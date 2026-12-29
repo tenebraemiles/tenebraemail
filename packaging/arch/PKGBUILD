@@ -1,0 +1,52 @@
+# Maintainer: TenebraeMail Contributors
+pkgname=tenebraemail
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Lightweight cross-platform desktop email client in Rust with KDE Frameworks 6 & Kirigami 6"
+arch=('x86_64')
+url="https://github.com/tenebraemiles/tenebraemail"
+license=('GPL-3.0-or-later')
+depends=(
+  'qt6-base'
+  'qt6-declarative'
+  'qt6-svg'
+  'qt6-webengine'
+  'kirigami'
+  'kcoreaddons'
+  'ki18n'
+  'kiconthemes'
+  'knotifications'
+  'kstatusnotifieritem'
+  'qqc2-desktop-style'
+  'breeze-icons'
+)
+makedepends=(
+  'cargo'
+  'gcc'
+  'lld'
+  'pkgconf'
+)
+
+build() {
+  local src_root="${TENEBRAE_SRC_ROOT:-$startdir/../..}"
+  local target_dir="${CARGO_TARGET_DIR:-$srcdir/target}"
+  if [ -x "$target_dir/release/tenebraemail" ] && [ "${TENEBRAE_PREBUILT:-0}" = "1" ]; then
+    return 0
+  fi
+  cd "$src_root"
+  export CARGO_TARGET_DIR="$target_dir"
+  cargo build --release --locked --bin tenebraemail
+}
+
+package() {
+  local src_root="${TENEBRAE_SRC_ROOT:-$startdir/../..}"
+  local target_dir="${CARGO_TARGET_DIR:-$srcdir/target}"
+
+  install -Dm755 "$target_dir/release/tenebraemail" "$pkgdir/usr/bin/tenebraemail"
+  install -Dm644 "$src_root/data/org.tenebraemail.app.desktop" \
+    "$pkgdir/usr/share/applications/org.tenebraemail.app.desktop"
+  install -Dm644 "$src_root/data/icons/hicolor/scalable/apps/org.tenebraemail.app.svg" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.tenebraemail.app.svg"
+  install -Dm644 "$src_root/LICENSE" \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

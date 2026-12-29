@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tenebraemail-core",
+    "crates/tenebraemail-ui",
+]
+default-members = [
+    "crates/tenebraemail-core",
+    "crates/tenebraemail-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+authors = ["TenebraeMail Contributors"]

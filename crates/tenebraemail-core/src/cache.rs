@@ -1,0 +1,1653 @@
+use crate::config::{create_private_dir, CacheConfig};
+use crate::crypto::{VaultCipher, CIPHER_NAME};
+use crate::error::{MailError, Result};
+use crate::models::{
+    AttachmentData, AttachmentMeta, CacheStats, Contact, DraftMessage, Folder, FolderRole,
+    MessageEnvelope, MessageFlags,
+};
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Encrypted body bundle stored per message inside SQLite.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedBodyPayload {
+    pub text_body: Option<String>,
+    pub raw_html_body: Option<String>,
+}
+
+/// Local encrypted SQLite cache for emails, bodies, attachments, drafts, and contacts.
+///
+/// Security properties:
+/// - All sensitive user content (subjects, senders, snippets, bodies, attachment names & bytes,
+///   drafts, contacts) is encrypted with XChaCha20-Poly1305 before reaching SQLite.
+/// - Every record binds its encryption to a unique AAD (`v1:<account>:<kind>:<id>`).
+/// - `PRAGMA secure_delete = ON` zeroes freed SQLite pages.
+/// - Enforces user-configurable `max_size_mb` with automatic LRU eviction.
+pub struct EncryptedCache {
+    db_path: PathBuf,
+    conn: Mutex<Connection>,
+    cipher: VaultCipher,
+    max_bytes: Mutex<u64>,
+}
+
+impl EncryptedCache {
+    pub fn open(cache_dir: &Path, cipher: VaultCipher, max_size_mb: u64) -> Result<Self> {
+        create_private_dir(cache_dir)?;
+        let db_path = cache_dir.join("mail_cache.db");
+        let conn = Connection::open(&db_path)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;
+             PRAGMA auto_vacuum = INCREMENTAL;",
+        )?;
+
+        let cache = Self {
+            db_path,
+            conn: Mutex::new(conn),
+            cipher,
+            max_bytes: Mutex::new(CacheConfig::clamp_max_size_mb(max_size_mb) * 1024 * 1024),
+        };
+        cache.init_schema()?;
+        cache.verify_key_canary()?;
+        Ok(cache)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cache_meta (
+                key TEXT PRIMARY KEY,
+                value BLOB NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS folders (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                unread_count INTEGER NOT NULL DEFAULT 0,
+                total_count INTEGER NOT NULL DEFAULT 0,
+                uid_validity INTEGER,
+                enc_meta BLOB NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_folders_account ON folders(account_id);
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                folder_id TEXT NOT NULL,
+                remote_uid TEXT NOT NULL,
+                message_id_hash TEXT,
+                date_ts INTEGER NOT NULL,
+                flags INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                has_body_cached INTEGER NOT NULL DEFAULT 0,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                raw_size_bytes INTEGER NOT NULL DEFAULT 0,
+                enc_size_bytes INTEGER NOT NULL DEFAULT 0,
+                cached_at INTEGER NOT NULL,
+                last_accessed_at INTEGER NOT NULL,
+                enc_envelope BLOB NOT NULL,
+                enc_body BLOB
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_folder_date ON messages(account_id, folder_id, date_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_lru ON messages(is_pinned ASC, last_accessed_at ASC);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_remote ON messages(account_id, folder_id, remote_uid);
+
+            CREATE TABLE IF NOT EXISTS attachments (
+                id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                enc_size_bytes INTEGER NOT NULL DEFAULT 0,
+                is_inline INTEGER NOT NULL DEFAULT 0,
+                content_id TEXT,
+                cached_at INTEGER NOT NULL,
+                last_accessed_at INTEGER NOT NULL,
+                enc_meta BLOB NOT NULL,
+                enc_data BLOB,
+                FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_attachments_msg ON attachments(message_id);
+            CREATE INDEX IF NOT EXISTS idx_attachments_lru ON attachments(last_accessed_at ASC);
+
+            CREATE TABLE IF NOT EXISTS drafts (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                enc_draft BLOB NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_drafts_account ON drafts(account_id, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS contacts (
+                id TEXT PRIMARY KEY,
+                email_hash TEXT NOT NULL UNIQUE,
+                use_count INTEGER NOT NULL DEFAULT 1,
+                last_used_at INTEGER NOT NULL,
+                enc_contact BLOB NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_contacts_usage ON contacts(use_count DESC, last_used_at DESC);
+
+            CREATE TABLE IF NOT EXISTS pop3_seen_uids (
+                account_id TEXT NOT NULL,
+                uidl_hash TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL,
+                PRIMARY KEY(account_id, uidl_hash)
+            );",
+        )?;
+        Ok(())
+    }
+
+    fn verify_key_canary(&self) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let canary: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT value FROM cache_meta WHERE key = 'key_canary'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        match canary {
+            Some(blob) => {
+                let pt = self
+                    .cipher
+                    .decrypt(&blob, b"tenebraemail:canary:v1")
+                    .map_err(|_| {
+                        MailError::Crypto(
+                            "Local cache encryption key does not match existing cache database"
+                                .to_string(),
+                        )
+                    })?;
+                if pt != b"TENEBRAEMAIL_OK_V1" {
+                    return Err(MailError::Crypto("Cache canary verification failed".into()));
+                }
+            }
+            None => {
+                let enc = self
+                    .cipher
+                    .encrypt(b"TENEBRAEMAIL_OK_V1", b"tenebraemail:canary:v1")?;
+                conn.execute(
+                    "INSERT INTO cache_meta (key, value) VALUES ('key_canary', ?1)",
+                    params![enc],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| MailError::Cache("Cache database mutex poisoned".into()))
+    }
+
+    /// Updates the user-configured maximum cache size (in MiB) and immediately enforces it.
+    pub fn set_max_size_mb(&self, max_size_mb: u64) -> Result<CacheStats> {
+        let clamped = CacheConfig::clamp_max_size_mb(max_size_mb);
+        {
+            let mut guard = self
+                .max_bytes
+                .lock()
+                .map_err(|_| MailError::Cache("Max size mutex poisoned".into()))?;
+            *guard = clamped * 1024 * 1024;
+        }
+        self.enforce_size_limit()?;
+        self.stats()
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        *self.max_bytes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stores or updates a folder record (encrypted metadata).
+    pub fn upsert_folder(&self, folder: &Folder) -> Result<()> {
+        let aad = format!("v1:{}:folder:{}", folder.account_id, folder.id);
+        let enc = self
+            .cipher
+            .encrypt(&serde_json::to_vec(folder)?, aad.as_bytes())?;
+        let now = Utc::now().timestamp();
+        let role_str = serde_json::to_string(&folder.role)?;
+
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO folders (id, account_id, role, unread_count, total_count, uid_validity, enc_meta, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                role = excluded.role,
+                uid_validity = COALESCE(excluded.uid_validity, folders.uid_validity),
+                enc_meta = excluded.enc_meta,
+                updated_at = excluded.updated_at",
+            params![
+                folder.id,
+                folder.account_id,
+                role_str,
+                folder.unread_count,
+                folder.total_count,
+                folder.uid_validity,
+                enc,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Upserts authoritative remote folders (IMAP/JMAP) and removes stale placeholder folders
+    /// for `account_id` that no longer exist on the server.
+    pub fn sync_remote_folder_list(&self, account_id: &str, remote_folders: &[Folder]) -> Result<()> {
+        if remote_folders.is_empty() {
+            return Ok(());
+        }
+        for folder in remote_folders {
+            self.upsert_folder(folder)?;
+        }
+        let remote_ids: std::collections::HashSet<&str> =
+            remote_folders.iter().map(|f| f.id.as_str()).collect();
+        let existing = self.list_folders(account_id)?;
+        let conn = self.lock_conn()?;
+        for f in existing {
+            if !remote_ids.contains(f.id.as_str()) {
+                let _ = conn.execute(
+                    "DELETE FROM folders WHERE id = ?1 AND account_id = ?2",
+                    params![f.id, account_id],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn list_folders(&self, account_id: &str) -> Result<Vec<Folder>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, enc_meta, unread_count, total_count FROM folders WHERE account_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![account_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, u32>(2)?,
+                row.get::<_, u32>(3)?,
+            ))
+        })?;
+
+        let mut folders = Vec::new();
+        for row in rows {
+            let (id, enc, unread, total) = row?;
+            let aad = format!("v1:{account_id}:folder:{id}");
+            let pt = self.cipher.decrypt(&enc, aad.as_bytes())?;
+            let mut folder: Folder = serde_json::from_slice(&pt)?;
+            folder.unread_count = unread;
+            folder.total_count = total;
+            folders.push(folder);
+        }
+        Ok(crate::models::organize_folder_hierarchy(account_id, folders))
+    }
+
+    pub fn ensure_default_folders(&self, account_id: &str) -> Result<Vec<Folder>> {
+        let existing = self.list_folders(account_id)?;
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
+        let defaults = [
+            ("INBOX", "Inbox", FolderRole::Inbox),
+            ("Drafts", "Drafts", FolderRole::Drafts),
+            ("Sent", "Sent", FolderRole::Sent),
+            ("Archive", "Archive", FolderRole::Archive),
+            ("Junk", "Junk", FolderRole::Junk),
+            ("Trash", "Trash", FolderRole::Trash),
+        ];
+        for (remote, name, role) in defaults {
+            let folder = Folder {
+                id: format!("{account_id}:{remote}"),
+                account_id: account_id.to_string(),
+                name: name.to_string(),
+                remote_path: remote.to_string(),
+                full_path: name.to_string(),
+                parent_path: None,
+                depth: 0,
+                selectable: true,
+                has_children: false,
+                role,
+                unread_count: 0,
+                total_count: 0,
+                uid_validity: None,
+            };
+            self.upsert_folder(&folder)?;
+        }
+        self.list_folders(account_id)
+    }
+
+    /// Stores or updates a message envelope, optional body, and optional attachments,
+    /// then enforces the user's cache size limit via LRU eviction.
+    pub fn upsert_message(
+        &self,
+        envelope: &MessageEnvelope,
+        body: Option<&CachedBodyPayload>,
+        attachments: &[AttachmentData],
+        cache_attachment_blobs: bool,
+        max_single_attachment_bytes: u64,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let env_aad = format!("v1:{}:env:{}", envelope.account_id, envelope.id);
+        let enc_env = self
+            .cipher
+            .encrypt(&serde_json::to_vec(envelope)?, env_aad.as_bytes())?;
+
+        let (enc_body, has_body) = match body {
+            Some(payload) => {
+                let body_aad = format!("v1:{}:body:{}", envelope.account_id, envelope.id);
+                let ct = self
+                    .cipher
+                    .encrypt(&serde_json::to_vec(payload)?, body_aad.as_bytes())?;
+                (Some(ct), true)
+            }
+            None => (None, envelope.has_body_cached),
+        };
+
+        let msg_enc_size = (enc_env.len() + enc_body.as_ref().map_or(0, Vec::len)) as i64;
+        let msg_id_hash = envelope
+            .message_id_header
+            .as_deref()
+            .map(|h| self.cipher.blind_index("msgid", h));
+
+        {
+            let mut conn = self.lock_conn()?;
+            let tx = conn.transaction()?;
+
+            tx.execute(
+                "INSERT INTO messages (
+                    id, account_id, folder_id, remote_uid, message_id_hash, date_ts,
+                    flags, has_attachments, has_body_cached, is_pinned,
+                    raw_size_bytes, enc_size_bytes, cached_at, last_accessed_at,
+                    enc_envelope, enc_body
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                ON CONFLICT(id) DO UPDATE SET
+                    folder_id = excluded.folder_id,
+                    flags = excluded.flags,
+                    has_attachments = excluded.has_attachments,
+                    has_body_cached = CASE WHEN excluded.enc_body IS NOT NULL THEN 1 ELSE messages.has_body_cached END,
+                    enc_envelope = excluded.enc_envelope,
+                    enc_body = COALESCE(excluded.enc_body, messages.enc_body),
+                    enc_size_bytes = CASE
+                        WHEN excluded.enc_body IS NOT NULL THEN excluded.enc_size_bytes
+                        ELSE length(excluded.enc_envelope) + COALESCE(length(messages.enc_body), 0)
+                    END,
+                    last_accessed_at = excluded.last_accessed_at",
+                params![
+                    envelope.id,
+                    envelope.account_id,
+                    envelope.folder_id,
+                    envelope.remote_uid,
+                    msg_id_hash,
+                    envelope.date.timestamp(),
+                    envelope.flags.to_bitmask(),
+                    envelope.has_attachments as i32,
+                    has_body as i32,
+                    envelope.is_pinned as i32,
+                    envelope.size_bytes as i64,
+                    msg_enc_size,
+                    now,
+                    now,
+                    enc_env,
+                    enc_body,
+                ],
+            )?;
+
+            for att in attachments {
+                let meta_aad = format!("v1:{}:attmeta:{}", envelope.account_id, att.meta.id);
+                let mut meta_copy = att.meta.clone();
+                let store_blob = cache_attachment_blobs
+                    && (att.data.len() as u64) <= max_single_attachment_bytes;
+                meta_copy.is_cached = store_blob;
+                let enc_meta = self
+                    .cipher
+                    .encrypt(&serde_json::to_vec(&meta_copy)?, meta_aad.as_bytes())?;
+                let enc_data = if store_blob {
+                    let data_aad = format!("v1:{}:attdata:{}", envelope.account_id, att.meta.id);
+                    Some(self.cipher.encrypt(&att.data, data_aad.as_bytes())?)
+                } else {
+                    None
+                };
+                let att_enc_size =
+                    (enc_meta.len() + enc_data.as_ref().map_or(0, Vec::len)) as i64;
+                tx.execute(
+                    "INSERT INTO attachments (
+                        id, message_id, account_id, size_bytes, enc_size_bytes,
+                        is_inline, content_id, cached_at, last_accessed_at,
+                        enc_meta, enc_data
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    ON CONFLICT(id) DO UPDATE SET
+                        enc_meta = excluded.enc_meta,
+                        enc_data = COALESCE(excluded.enc_data, attachments.enc_data),
+                        enc_size_bytes = excluded.enc_size_bytes,
+                        last_accessed_at = excluded.last_accessed_at",
+                    params![
+                        att.meta.id,
+                        envelope.id,
+                        envelope.account_id,
+                        att.meta.size_bytes as i64,
+                        att_enc_size,
+                        att.meta.is_inline as i32,
+                        att.meta.content_id,
+                        now,
+                        now,
+                        enc_meta,
+                        enc_data,
+                    ],
+                )?;
+            }
+
+            // Recompute folder counts.
+            recompute_folder_counts_tx(&tx, &envelope.folder_id)?;
+            tx.commit()?;
+        }
+
+        // Index sender/recipients in encrypted contact store for composer autocomplete.
+        for addr in envelope.from.iter().chain(envelope.to.iter()) {
+            let _ = self.record_contact(addr.name.as_deref(), &addr.address);
+        }
+
+        self.enforce_size_limit()?;
+        Ok(())
+    }
+
+    pub fn list_messages(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<MessageEnvelope>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, flags, has_body_cached, is_pinned, enc_envelope
+             FROM messages
+             WHERE account_id = ?1 AND folder_id = ?2
+             ORDER BY date_ts DESC
+             LIMIT ?3 OFFSET ?4",
+        )?;
+        let rows = stmt.query_map(params![account_id, folder_id, limit, offset], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, i32>(2)? != 0,
+                row.get::<_, i32>(3)? != 0,
+                row.get::<_, Vec<u8>>(4)?,
+            ))
+        })?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            let (id, flags_bits, has_body, is_pinned, enc) = row?;
+            let aad = format!("v1:{account_id}:env:{id}");
+            let pt = self.cipher.decrypt(&enc, aad.as_bytes())?;
+            let mut env: MessageEnvelope = serde_json::from_slice(&pt)?;
+            env.flags = MessageFlags::from_bitmask(flags_bits);
+            env.has_body_cached = has_body;
+            env.is_pinned = is_pinned;
+            list.push(env);
+        }
+        Ok(list)
+    }
+
+    /// Loads and decrypts a single message envelope, body, and attachment metadata,
+    /// updating `last_accessed_at` for LRU tracking.
+    pub fn get_message(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<(MessageEnvelope, Option<CachedBodyPayload>, Vec<AttachmentMeta>)>> {
+        let now = Utc::now().timestamp();
+        let conn = self.lock_conn()?;
+
+        let row: Option<(String, u32, i32, i32, Vec<u8>, Option<Vec<u8>>)> = conn
+            .query_row(
+                "SELECT account_id, flags, has_body_cached, is_pinned, enc_envelope, enc_body
+                 FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((account_id, flags_bits, has_body, is_pinned, enc_env, enc_body)) = row else {
+            return Ok(None);
+        };
+
+        let _ = conn.execute(
+            "UPDATE messages SET last_accessed_at = ?1 WHERE id = ?2",
+            params![now, message_id],
+        );
+
+        let env_aad = format!("v1:{account_id}:env:{message_id}");
+        let mut env: MessageEnvelope =
+            serde_json::from_slice(&self.cipher.decrypt(&enc_env, env_aad.as_bytes())?)?;
+        env.flags = MessageFlags::from_bitmask(flags_bits);
+        env.has_body_cached = has_body != 0;
+        env.is_pinned = is_pinned != 0;
+
+        let body = match enc_body {
+            Some(blob) => {
+                let body_aad = format!("v1:{account_id}:body:{message_id}");
+                let pt = self.cipher.decrypt(&blob, body_aad.as_bytes())?;
+                Some(serde_json::from_slice(&pt)?)
+            }
+            None => None,
+        };
+
+        let mut att_stmt = conn.prepare(
+            "SELECT id, enc_meta, enc_data IS NOT NULL FROM attachments WHERE message_id = ?1",
+        )?;
+        let att_rows = att_stmt.query_map(params![message_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i32>(2)? != 0,
+            ))
+        })?;
+        let mut attachments = Vec::new();
+        for ar in att_rows {
+            let (att_id, enc_meta, is_cached) = ar?;
+            let meta_aad = format!("v1:{account_id}:attmeta:{att_id}");
+            let mut meta: AttachmentMeta =
+                serde_json::from_slice(&self.cipher.decrypt(&enc_meta, meta_aad.as_bytes())?)?;
+            meta.is_cached = is_cached;
+            attachments.push(meta);
+        }
+
+        Ok(Some((env, body, attachments)))
+    }
+
+    /// Decrypts and returns a cached attachment's binary bytes.
+    pub fn get_attachment_data(&self, attachment_id: &str) -> Result<Option<(AttachmentMeta, Vec<u8>)>> {
+        let now = Utc::now().timestamp();
+        let conn = self.lock_conn()?;
+        let row: Option<(String, Vec<u8>, Option<Vec<u8>>)> = conn
+            .query_row(
+                "SELECT account_id, enc_meta, enc_data FROM attachments WHERE id = ?1",
+                params![attachment_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((account_id, enc_meta, enc_data)) = row else {
+            return Ok(None);
+        };
+        let Some(blob) = enc_data else {
+            return Ok(None);
+        };
+        let _ = conn.execute(
+            "UPDATE attachments SET last_accessed_at = ?1 WHERE id = ?2",
+            params![now, attachment_id],
+        );
+        let meta_aad = format!("v1:{account_id}:attmeta:{attachment_id}");
+        let data_aad = format!("v1:{account_id}:attdata:{attachment_id}");
+        let meta: AttachmentMeta =
+            serde_json::from_slice(&self.cipher.decrypt(&enc_meta, meta_aad.as_bytes())?)?;
+        let data = self.cipher.decrypt(&blob, data_aad.as_bytes())?;
+        Ok(Some((meta, data)))
+    }
+
+    /// Sets authoritative server-reported `(total_count, unread_count)` for a folder
+    /// (e.g. from IMAP `STATUS (MESSAGES UNSEEN)` on Gmail's `[Gmail]/All Mail`).
+    pub fn set_folder_counts(
+        &self,
+        folder_id: &str,
+        total_count: u32,
+        unread_count: u32,
+    ) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE folders SET total_count = ?1, unread_count = ?2 WHERE id = ?3",
+            params![total_count, unread_count, folder_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_flags(&self, message_id: &str, flags: MessageFlags) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let info: Option<(String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT account_id, folder_id, message_id_hash FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let mut touched_folders = std::collections::HashSet::new();
+        if let Some((account_id, folder_id, msg_id_hash)) = info {
+            touched_folders.insert(folder_id);
+            tx.execute(
+                "UPDATE messages SET flags = ?1 WHERE id = ?2",
+                params![flags.to_bitmask(), message_id],
+            )?;
+
+            // Propagate flags to sibling copies sharing the same RFC 5322 Message-ID in other
+            // folders of the same account (crucial for Gmail labels like Inbox + [Gmail]/All Mail).
+            if let Some(hash) = msg_id_hash {
+                let sibling_folders: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT DISTINCT folder_id FROM messages
+                         WHERE account_id = ?1 AND message_id_hash = ?2 AND id != ?3",
+                    )?;
+                    let rows = stmt.query_map(params![account_id, hash, message_id], |r| r.get(0))?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                if !sibling_folders.is_empty() {
+                    tx.execute(
+                        "UPDATE messages SET flags = ?1
+                         WHERE account_id = ?2 AND message_id_hash = ?3 AND id != ?4",
+                        params![flags.to_bitmask(), account_id, hash, message_id],
+                    )?;
+                    for sf in sibling_folders {
+                        touched_folders.insert(sf);
+                    }
+                }
+            }
+        }
+
+        for fid in touched_folders {
+            recompute_folder_counts_tx(&tx, &fid)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_pinned(&self, message_id: &str, pinned: bool) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE messages SET is_pinned = ?1 WHERE id = ?2",
+            params![pinned as i32, message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn move_message(&self, message_id: &str, target_folder_id: &str) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let old_folder: Option<String> = tx
+            .query_row(
+                "SELECT folder_id FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tx.execute(
+            "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
+            params![target_folder_id, message_id],
+        )?;
+        if let Some(old) = old_folder {
+            recompute_folder_counts_tx(&tx, &old)?;
+        }
+        recompute_folder_counts_tx(&tx, target_folder_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_message(&self, message_id: &str) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let folder_id: Option<String> = tx
+            .query_row(
+                "SELECT folder_id FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+        if let Some(fid) = folder_id {
+            recompute_folder_counts_tx(&tx, &fid)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_account_data(&self, account_id: &str) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM attachments WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM messages WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM folders WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM drafts WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM pop3_seen_uids WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Searches decrypted envelopes (and optionally cached bodies) in memory so no plaintext
+    /// search index ever touches disk.
+    pub fn search_messages(
+        &self,
+        account_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageEnvelope>> {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.lock_conn()?;
+        let mut sql = String::from(
+            "SELECT id, account_id, flags, has_body_cached, is_pinned, enc_envelope, enc_body
+             FROM messages ",
+        );
+        if account_id.is_some() {
+            sql.push_str("WHERE account_id = ?1 ");
+        }
+        sql.push_str("ORDER BY date_ts DESC LIMIT 2000");
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut matches = Vec::new();
+
+        let process_row = |id: String,
+                           acct: String,
+                           flags_bits: u32,
+                           has_body: bool,
+                           is_pinned: bool,
+                           enc_env: Vec<u8>,
+                           enc_body: Option<Vec<u8>>|
+         -> Option<MessageEnvelope> {
+            let env_aad = format!("v1:{acct}:env:{id}");
+            let pt = self.cipher.decrypt(&enc_env, env_aad.as_bytes()).ok()?;
+            let mut env: MessageEnvelope = serde_json::from_slice(&pt).ok()?;
+            env.flags = MessageFlags::from_bitmask(flags_bits);
+            env.has_body_cached = has_body;
+            env.is_pinned = is_pinned;
+
+            let hit_env = env.subject.to_ascii_lowercase().contains(&needle)
+                || env.snippet.to_ascii_lowercase().contains(&needle)
+                || env.from.iter().any(|a| {
+                    a.address.to_ascii_lowercase().contains(&needle)
+                        || a.name
+                            .as_deref()
+                            .map(|n| n.to_ascii_lowercase().contains(&needle))
+                            .unwrap_or(false)
+                })
+                || env
+                    .to
+                    .iter()
+                    .any(|a| a.address.to_ascii_lowercase().contains(&needle));
+
+            if hit_env {
+                return Some(env);
+            }
+
+            if let Some(blob) = enc_body {
+                let body_aad = format!("v1:{acct}:body:{id}");
+                if let Ok(bpt) = self.cipher.decrypt(&blob, body_aad.as_bytes()) {
+                    if let Ok(payload) = serde_json::from_slice::<CachedBodyPayload>(&bpt) {
+                        if payload
+                            .text_body
+                            .as_deref()
+                            .map(|t| t.to_ascii_lowercase().contains(&needle))
+                            .unwrap_or(false)
+                        {
+                            return Some(env);
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        if let Some(acct) = account_id {
+            let rows = stmt.query_map(params![acct], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, u32>(2)?,
+                    r.get::<_, i32>(3)? != 0,
+                    r.get::<_, i32>(4)? != 0,
+                    r.get::<_, Vec<u8>>(5)?,
+                    r.get::<_, Option<Vec<u8>>>(6)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, acct, flags, hb, pin, ee, eb) = row?;
+                if let Some(env) = process_row(id, acct, flags, hb, pin, ee, eb) {
+                    matches.push(env);
+                    if matches.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, u32>(2)?,
+                    r.get::<_, i32>(3)? != 0,
+                    r.get::<_, i32>(4)? != 0,
+                    r.get::<_, Vec<u8>>(5)?,
+                    r.get::<_, Option<Vec<u8>>>(6)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, acct, flags, hb, pin, ee, eb) = row?;
+                if let Some(env) = process_row(id, acct, flags, hb, pin, ee, eb) {
+                    matches.push(env);
+                    if matches.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(matches)
+    }
+
+    // --- Drafts (encrypted) ---
+
+    pub fn save_draft(&self, draft: &DraftMessage) -> Result<()> {
+        let aad = format!("v1:{}:draft:{}", draft.account_id, draft.id);
+        let enc = self
+            .cipher
+            .encrypt(&serde_json::to_vec(draft)?, aad.as_bytes())?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO drafts (id, account_id, updated_at, enc_draft)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                account_id = excluded.account_id,
+                updated_at = excluded.updated_at,
+                enc_draft = excluded.enc_draft",
+            params![draft.id, draft.account_id, draft.updated_at.timestamp(), enc],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_drafts(&self, account_id: Option<&str>) -> Result<Vec<DraftMessage>> {
+        let conn = self.lock_conn()?;
+        let mut drafts = Vec::new();
+        if let Some(acct) = account_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, account_id, enc_draft FROM drafts WHERE account_id = ?1 ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt.query_map(params![acct], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, a, enc) = row?;
+                let aad = format!("v1:{a}:draft:{id}");
+                let pt = self.cipher.decrypt(&enc, aad.as_bytes())?;
+                drafts.push(serde_json::from_slice(&pt)?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, account_id, enc_draft FROM drafts ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, a, enc) = row?;
+                let aad = format!("v1:{a}:draft:{id}");
+                let pt = self.cipher.decrypt(&enc, aad.as_bytes())?;
+                drafts.push(serde_json::from_slice(&pt)?);
+            }
+        }
+        Ok(drafts)
+    }
+
+    pub fn delete_draft(&self, draft_id: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM drafts WHERE id = ?1", params![draft_id])?;
+        Ok(())
+    }
+
+    // --- Contacts autocomplete (encrypted) ---
+
+    pub fn record_contact(&self, name: Option<&str>, email: &str) -> Result<()> {
+        let clean_email = email.trim().to_ascii_lowercase();
+        if clean_email.is_empty() || !clean_email.contains('@') {
+            return Ok(());
+        }
+        let hash = self.cipher.blind_index("contact", &clean_email);
+        let now = Utc::now();
+        let conn = self.lock_conn()?;
+
+        let existing: Option<(String, u32, Vec<u8>)> = conn
+            .query_row(
+                "SELECT id, use_count, enc_contact FROM contacts WHERE email_hash = ?1",
+                params![hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let contact = match existing {
+            Some((id, count, enc)) => {
+                let aad = format!("v1:global:contact:{id}");
+                let mut existing_c: Contact =
+                    serde_json::from_slice(&self.cipher.decrypt(&enc, aad.as_bytes())?)?;
+                if existing_c.name.is_none() {
+                    existing_c.name = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                }
+                existing_c.use_count = count.saturating_add(1);
+                existing_c.last_used_at = now;
+                existing_c
+            }
+            None => Contact {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                email: clean_email,
+                use_count: 1,
+                last_used_at: now,
+            },
+        };
+
+        let aad = format!("v1:global:contact:{}", contact.id);
+        let enc = self
+            .cipher
+            .encrypt(&serde_json::to_vec(&contact)?, aad.as_bytes())?;
+        conn.execute(
+            "INSERT INTO contacts (id, email_hash, use_count, last_used_at, enc_contact)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(email_hash) DO UPDATE SET
+                use_count = excluded.use_count,
+                last_used_at = excluded.last_used_at,
+                enc_contact = excluded.enc_contact",
+            params![
+                contact.id,
+                hash,
+                contact.use_count,
+                now.timestamp(),
+                enc
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn search_contacts(&self, prefix: &str, limit: usize) -> Result<Vec<Contact>> {
+        let needle = prefix.trim().to_ascii_lowercase();
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, enc_contact FROM contacts ORDER BY use_count DESC, last_used_at DESC LIMIT 500",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, enc) = row?;
+            let aad = format!("v1:global:contact:{id}");
+            if let Ok(pt) = self.cipher.decrypt(&enc, aad.as_bytes()) {
+                if let Ok(c) = serde_json::from_slice::<Contact>(&pt) {
+                    if needle.is_empty()
+                        || c.email.to_ascii_lowercase().contains(&needle)
+                        || c.name
+                            .as_deref()
+                            .map(|n| n.to_ascii_lowercase().contains(&needle))
+                            .unwrap_or(false)
+                    {
+                        out.push(c);
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    // --- POP3 UIDL tracking ---
+
+    pub fn is_pop3_uidl_seen(&self, account_id: &str, uidl: &str) -> Result<bool> {
+        let hash = self.cipher.blind_index("pop3uidl", uidl);
+        let conn = self.lock_conn()?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM pop3_seen_uids WHERE account_id = ?1 AND uidl_hash = ?2",
+                params![account_id, hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn mark_pop3_uidl_seen(&self, account_id: &str, uidl: &str) -> Result<()> {
+        let hash = self.cipher.blind_index("pop3uidl", uidl);
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO pop3_seen_uids (account_id, uidl_hash, fetched_at) VALUES (?1, ?2, ?3)",
+            params![account_id, hash, Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the highest numeric IMAP UID cached in a folder (for incremental sync).
+    pub fn highest_numeric_uid(&self, account_id: &str, folder_id: &str) -> Result<u32> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT remote_uid FROM messages WHERE account_id = ?1 AND folder_id = ?2",
+        )?;
+        let rows = stmt.query_map(params![account_id, folder_id], |r| r.get::<_, String>(0))?;
+        let mut max_uid = 0u32;
+        for r in rows {
+            if let Ok(uid) = r?.parse::<u32>() {
+                if uid > max_uid {
+                    max_uid = uid;
+                }
+            }
+        }
+        Ok(max_uid)
+    }
+
+    // --- Size Limit & LRU Eviction Engine ---
+
+    /// Enforces the user-configured maximum cache size by evicting LRU items in tiers:
+    /// 1. Cached binary attachment payloads (oldest accessed first)
+    /// 2. Cached message bodies for non-pinned messages (oldest accessed first, keeping envelopes)
+    /// 3. Oldest non-pinned message envelopes if still over budget
+    pub fn enforce_size_limit(&self) -> Result<u64> {
+        let budget = self.max_bytes();
+        let mut evicted_bytes = 0u64;
+        let mut conn = self.lock_conn()?;
+
+        let current_usage = query_total_encrypted_bytes(&conn)?;
+        if current_usage <= budget {
+            return Ok(0);
+        }
+
+        let mut remaining_to_free = current_usage - budget;
+        let tx = conn.transaction()?;
+
+        // Tier 1: Evict attachment binary payloads (LRU)
+        if remaining_to_free > 0 {
+            let candidates: Vec<(String, i64, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT a.id, length(a.enc_meta), length(a.enc_data)
+                     FROM attachments a
+                     JOIN messages m ON m.id = a.message_id
+                     WHERE a.enc_data IS NOT NULL AND m.is_pinned = 0
+                     ORDER BY a.last_accessed_at ASC",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for (att_id, meta_len, data_len) in candidates {
+                if remaining_to_free == 0 {
+                    break;
+                }
+                tx.execute(
+                    "UPDATE attachments SET enc_data = NULL, enc_size_bytes = ?1 WHERE id = ?2",
+                    params![meta_len, att_id],
+                )?;
+                let freed = data_len.max(0) as u64;
+                evicted_bytes += freed;
+                remaining_to_free = remaining_to_free.saturating_sub(freed);
+            }
+        }
+
+        // Tier 2: Evict cached bodies of non-pinned messages (LRU), preserving envelopes
+        if remaining_to_free > 0 {
+            let candidates: Vec<(String, i64, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, length(enc_envelope), length(enc_body)
+                     FROM messages
+                     WHERE enc_body IS NOT NULL AND is_pinned = 0
+                     ORDER BY last_accessed_at ASC",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for (msg_id, env_len, body_len) in candidates {
+                if remaining_to_free == 0 {
+                    break;
+                }
+                tx.execute(
+                    "UPDATE messages SET enc_body = NULL, has_body_cached = 0, enc_size_bytes = ?1 WHERE id = ?2",
+                    params![env_len, msg_id],
+                )?;
+                let freed = body_len.max(0) as u64;
+                evicted_bytes += freed;
+                remaining_to_free = remaining_to_free.saturating_sub(freed);
+            }
+        }
+
+        // Tier 3: Evict oldest non-pinned envelopes if budget is still exceeded
+        if remaining_to_free > 0 {
+            let candidates: Vec<(String, String, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, folder_id, enc_size_bytes
+                     FROM messages
+                     WHERE is_pinned = 0
+                     ORDER BY last_accessed_at ASC",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            let mut touched_folders = std::collections::HashSet::new();
+            for (msg_id, folder_id, size_b) in candidates {
+                if remaining_to_free == 0 {
+                    break;
+                }
+                tx.execute("DELETE FROM messages WHERE id = ?1", params![msg_id])?;
+                touched_folders.insert(folder_id);
+                let freed = size_b.max(0) as u64;
+                evicted_bytes += freed;
+                remaining_to_free = remaining_to_free.saturating_sub(freed);
+            }
+            for fid in touched_folders {
+                recompute_folder_counts_tx(&tx, &fid)?;
+            }
+        }
+
+        tx.commit()?;
+        if evicted_bytes > 0 {
+            let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+        }
+        Ok(evicted_bytes)
+    }
+
+    /// Reclaims free SQLite pages securely on disk.
+    pub fn compact(&self) -> Result<CacheStats> {
+        {
+            let conn = self.lock_conn()?;
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        }
+        self.stats()
+    }
+
+    /// Clears all cached emails & attachments (preserving drafts and contacts).
+    pub fn clear_mail_cache(&self) -> Result<CacheStats> {
+        {
+            let mut conn = self.lock_conn()?;
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM attachments", [])?;
+            tx.execute("DELETE FROM messages", [])?;
+            tx.execute(
+                "UPDATE folders SET unread_count = 0, total_count = 0",
+                [],
+            )?;
+            tx.commit()?;
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        }
+        self.stats()
+    }
+
+    pub fn stats(&self) -> Result<CacheStats> {
+        let conn = self.lock_conn()?;
+        let used_bytes = query_total_encrypted_bytes(&conn)?;
+        let message_count: u64 =
+            conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        let cached_body_count: u64 = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE has_body_cached = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let attachment_count: u64 = conn.query_row(
+            "SELECT COUNT(*) FROM attachments WHERE enc_data IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let db_file_bytes = std::fs::metadata(&self.db_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let max_bytes = self.max_bytes();
+
+        Ok(CacheStats {
+            used_bytes,
+            max_bytes,
+            max_size_mb: max_bytes / (1024 * 1024),
+            message_count,
+            cached_body_count,
+            attachment_count,
+            db_file_bytes,
+            cipher_name: CIPHER_NAME.to_string(),
+        })
+    }
+
+    /// Helper for tests: directly override byte budget for fine-grained eviction tests.
+    #[cfg(test)]
+    pub(crate) fn set_max_bytes_for_test(&self, bytes: u64) -> Result<u64> {
+        *self.max_bytes.lock().unwrap() = bytes;
+        self.enforce_size_limit()
+    }
+}
+
+fn query_total_encrypted_bytes(conn: &Connection) -> Result<u64> {
+    let msg_bytes: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(enc_size_bytes), 0) FROM messages",
+        [],
+        |r| r.get(0),
+    )?;
+    let att_bytes: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(enc_size_bytes), 0) FROM attachments",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok((msg_bytes.max(0) + att_bytes.max(0)) as u64)
+}
+
+fn recompute_folder_counts_tx(tx: &rusqlite::Transaction<'_>, folder_id: &str) -> Result<()> {
+    let total: u32 = tx.query_row(
+        "SELECT COUNT(*) FROM messages WHERE folder_id = ?1",
+        params![folder_id],
+        |r| r.get(0),
+    )?;
+    let unread: u32 = tx.query_row(
+        "SELECT COUNT(*) FROM messages WHERE folder_id = ?1 AND (flags & 1) = 0",
+        params![folder_id],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "UPDATE folders SET total_count = ?1, unread_count = ?2 WHERE id = ?3",
+        params![total, unread, folder_id],
+    )?;
+    Ok(())
+}
+
+pub fn format_timestamp(dt: &DateTime<Utc>) -> String {
+    dt.to_rfc3339()
+}
+
+/// Result of checking free disk space for a requested cache size limit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheDiskCheck {
+    pub cache_path: String,
+    pub disk_info_available: bool,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub current_cache_bytes: u64,
+    pub requested_max_bytes: u64,
+    pub projected_free_bytes: u64,
+    pub projected_free_percent: f64,
+    pub min_recommended_free_bytes: u64,
+    pub low_space_warning: bool,
+    pub warning_message: Option<String>,
+}
+
+/// Queries `(total_bytes, available_bytes)` for the filesystem containing `path`
+/// (walking up to the nearest existing ancestor if `path` does not exist yet).
+pub fn query_filesystem_space(path: &Path) -> Option<(u64, u64)> {
+    let mut probe = path;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
+            return None;
+        }
+        let block_size = if stat.f_frsize > 0 {
+            stat.f_frsize as u64
+        } else {
+            stat.f_bsize as u64
+        };
+        let total = (stat.f_blocks as u64).saturating_mul(block_size);
+        let available = (stat.f_bavail as u64).saturating_mul(block_size);
+        Some((total, available))
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let mut wide: Vec<u16> = probe.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut free_avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut total_free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                &mut total,
+                &mut total_free,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        Some((total, free_avail))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = probe;
+        None
+    }
+}
+
+/// Pure disk-space evaluation helper: warns if filling the cache to `requested_max_mb`
+/// would leave strictly less than 10% of the filesystem free.
+pub fn evaluate_disk_space_math(
+    cache_path: &Path,
+    disk_space: Option<(u64, u64)>,
+    current_cache_bytes: u64,
+    requested_max_mb: u64,
+) -> CacheDiskCheck {
+    let clamped_mb = crate::config::CacheConfig::clamp_max_size_mb(requested_max_mb);
+    let requested_max_bytes = clamped_mb.saturating_mul(1024 * 1024);
+    let path_str = cache_path.display().to_string();
+
+    let Some((total_bytes, available_bytes)) = disk_space.filter(|(t, _)| *t > 0) else {
+        return CacheDiskCheck {
+            cache_path: path_str,
+            disk_info_available: false,
+            total_bytes: 0,
+            available_bytes: 0,
+            current_cache_bytes,
+            requested_max_bytes,
+            projected_free_bytes: 0,
+            projected_free_percent: 0.0,
+            min_recommended_free_bytes: 0,
+            low_space_warning: false,
+            warning_message: None,
+        };
+    };
+
+    let additional_bytes = requested_max_bytes.saturating_sub(current_cache_bytes);
+    let projected_free_bytes = available_bytes.saturating_sub(additional_bytes);
+    let projected_free_percent = (projected_free_bytes as f64 / total_bytes as f64) * 100.0;
+    let min_recommended_free_bytes = total_bytes / 10;
+    let low_space_warning = (projected_free_bytes as u128) * 10 < (total_bytes as u128);
+
+    let warning_message = if low_space_warning {
+        if additional_bytes > available_bytes {
+            Some(format!(
+                "Warning: A {} cache limit exceeds the {} currently available on {}. Filling the cache would exhaust disk space (recommended minimum free space: 10%, {}).",
+                format_human_bytes(requested_max_bytes),
+                format_human_bytes(available_bytes),
+                path_str,
+                format_human_bytes(min_recommended_free_bytes),
+            ))
+        } else {
+            Some(format!(
+                "Warning: Setting the cache limit to {} would leave only {} ({:.1}%) free on {} if full, which is below the recommended 10% free space threshold ({}).",
+                format_human_bytes(requested_max_bytes),
+                format_human_bytes(projected_free_bytes),
+                projected_free_percent,
+                path_str,
+                format_human_bytes(min_recommended_free_bytes),
+            ))
+        }
+    } else {
+        None
+    };
+
+    CacheDiskCheck {
+        cache_path: path_str,
+        disk_info_available: true,
+        total_bytes,
+        available_bytes,
+        current_cache_bytes,
+        requested_max_bytes,
+        projected_free_bytes,
+        projected_free_percent,
+        min_recommended_free_bytes,
+        low_space_warning,
+        warning_message,
+    }
+}
+
+/// Measures on-disk cache size and evaluates filesystem free space for `requested_max_mb`.
+pub fn evaluate_cache_disk_space(cache_dir: &Path, requested_max_mb: u64) -> CacheDiskCheck {
+    let mut on_disk = 0u64;
+    for name in ["mail_cache.db", "mail_cache.db-wal", "mail_cache.db-shm"] {
+        if let Ok(meta) = std::fs::metadata(cache_dir.join(name)) {
+            on_disk = on_disk.saturating_add(meta.len());
+        }
+    }
+    let space = query_filesystem_space(cache_dir);
+    evaluate_disk_space_math(cache_dir, space, on_disk, requested_max_mb)
+}
+
+fn format_human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{EmailAddress, SecurityMetadata};
+
+    fn sample_envelope(id: &str, subject: &str, offset_secs: i64) -> MessageEnvelope {
+        MessageEnvelope {
+            id: id.to_string(),
+            account_id: "acct1".to_string(),
+            folder_id: "acct1:INBOX".to_string(),
+            remote_uid: id.to_string(),
+            message_id_header: Some(format!("<{id}@example.com>")),
+            in_reply_to: None,
+            references: vec![],
+            subject: subject.to_string(),
+            from: vec![EmailAddress::new(Some("Alice".into()), "alice@example.com")],
+            to: vec![EmailAddress::new(Some("Bob".into()), "bob@example.com")],
+            cc: vec![],
+            reply_to: vec![],
+            date: DateTime::from_timestamp(1_700_000_000 + offset_secs, 0).unwrap(),
+            snippet: "Hello secret snippet".to_string(),
+            flags: MessageFlags::default(),
+            has_attachments: false,
+            has_body_cached: true,
+            size_bytes: 1024,
+            is_pinned: false,
+            security: SecurityMetadata::default(),
+        }
+    }
+
+    #[test]
+    fn encrypted_at_rest_and_lru_eviction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cipher = VaultCipher::generate_random();
+        let cache = EncryptedCache::open(tmp.path(), cipher, 64).unwrap();
+        cache.ensure_default_folders("acct1").unwrap();
+
+        let secret_marker = "TOP_SECRET_TENEBRAE_CONTENT_998877";
+        for i in 0..5 {
+            let env = sample_envelope(&format!("m{i}"), &format!("Subject {i} {secret_marker}"), i * 10);
+            let body = CachedBodyPayload {
+                text_body: Some(format!("Body {i}: {}", "A".repeat(4096))),
+                raw_html_body: None,
+            };
+            cache
+                .upsert_message(&env, Some(&body), &[], true, 10 * 1024 * 1024)
+                .unwrap();
+        }
+
+        // Verify plaintext NEVER appears in the SQLite file on disk!
+        let raw_db_bytes = std::fs::read(tmp.path().join("mail_cache.db")).unwrap();
+        assert!(
+            !raw_db_bytes
+                .windows(secret_marker.len())
+                .any(|w| w == secret_marker.as_bytes()),
+            "Plaintext subject leaked into SQLite database!"
+        );
+
+        // Search still finds decrypted content in memory.
+        let found = cache.search_messages(Some("acct1"), "Subject 3", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "m3");
+
+        // Enforce tight byte budget -> oldest bodies should be evicted!
+        let before = cache.stats().unwrap();
+        assert!(before.used_bytes > 15_000);
+        let freed = cache.set_max_bytes_for_test(8_000).unwrap();
+        assert!(freed > 0);
+        let after = cache.stats().unwrap();
+        assert!(after.used_bytes <= 8_000);
+    }
+
+    #[test]
+    fn marking_read_propagates_to_gmail_all_mail_sibling_and_updates_unread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cipher = VaultCipher::generate_random();
+        let cache = EncryptedCache::open(tmp.path(), cipher, 64).unwrap();
+
+        let inbox = Folder {
+            id: "acct1:INBOX".into(),
+            account_id: "acct1".into(),
+            name: "Inbox".into(),
+            remote_path: "INBOX".into(),
+            full_path: "INBOX".into(),
+            parent_path: None,
+            depth: 0,
+            selectable: true,
+            has_children: false,
+            role: FolderRole::Inbox,
+            unread_count: 0,
+            total_count: 0,
+            uid_validity: None,
+        };
+        let all_mail = Folder {
+            id: "acct1:[Gmail]/All Mail".into(),
+            account_id: "acct1".into(),
+            name: "All Mail".into(),
+            remote_path: "[Gmail]/All Mail".into(),
+            full_path: "All Mail".into(),
+            parent_path: None,
+            depth: 0,
+            selectable: true,
+            has_children: false,
+            role: FolderRole::Archive,
+            unread_count: 0,
+            total_count: 0,
+            uid_validity: None,
+        };
+        cache.upsert_folder(&inbox).unwrap();
+        cache.upsert_folder(&all_mail).unwrap();
+
+        // Same email (identical Message-ID header) cached in both Inbox and [Gmail]/All Mail.
+        let mut env_inbox = sample_envelope("inbox-1", "Shared Gmail Message", 0);
+        env_inbox.message_id_header = Some("<shared-gmail-msg@example.com>".into());
+        let mut env_all = sample_envelope("all-1", "Shared Gmail Message", 0);
+        env_all.folder_id = all_mail.id.clone();
+        env_all.message_id_header = Some("<shared-gmail-msg@example.com>".into());
+
+        cache.upsert_message(&env_inbox, None, &[], true, 1024).unwrap();
+        cache.upsert_message(&env_all, None, &[], true, 1024).unwrap();
+
+        let before_all = cache
+            .list_folders("acct1")
+            .unwrap()
+            .into_iter()
+            .find(|f| f.id == all_mail.id)
+            .unwrap();
+        assert_eq!(before_all.unread_count, 1);
+
+        // Mark read in Inbox -> [Gmail]/All Mail copy and unread count must also update!
+        cache
+            .update_flags(
+                "inbox-1",
+                MessageFlags {
+                    seen: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let after_all = cache
+            .list_folders("acct1")
+            .unwrap()
+            .into_iter()
+            .find(|f| f.id == all_mail.id)
+            .unwrap();
+        assert_eq!(after_all.unread_count, 0);
+
+        let (all_env, _, _) = cache.get_message("all-1").unwrap().unwrap();
+        assert!(all_env.flags.seen);
+    }
+
+    #[test]
+    fn cache_disk_space_warns_below_ten_percent_free() {
+        let gib = 1024u64 * 1024 * 1024;
+        let path = Path::new("/tmp/tenebraemail-test-cache");
+
+        // 100 GiB total, 25 GiB free, 0.5 GiB currently used:
+        // Choosing 10 GiB leaves ~15.5 GiB (15.5%) >= 10% -> no warning.
+        let safe = evaluate_disk_space_math(path, Some((100 * gib, 25 * gib)), gib / 2, 10 * 1024);
+        assert!(safe.disk_info_available);
+        assert!(!safe.low_space_warning);
+        assert!(safe.warning_message.is_none());
+
+        // Choosing 20 GiB leaves ~5.5 GiB (5.5%) < 10% -> warning.
+        let low = evaluate_disk_space_math(path, Some((100 * gib, 25 * gib)), gib / 2, 20 * 1024);
+        assert!(low.low_space_warning);
+        assert!(low.projected_free_percent < 10.0);
+        assert!(low.warning_message.as_deref().unwrap().contains("below the recommended 10%"));
+
+        // Choosing 40 GiB exceeds 25 GiB available -> warning about exhausting space.
+        let overflow = evaluate_disk_space_math(path, Some((100 * gib, 25 * gib)), 0, 40 * 1024);
+        assert!(overflow.low_space_warning);
+        assert_eq!(overflow.projected_free_bytes, 0);
+        assert!(overflow.warning_message.as_deref().unwrap().contains("exceeds"));
+
+        // Verify live OS query works on a real temp directory.
+        let tmp = tempfile::tempdir().unwrap();
+        let live = evaluate_cache_disk_space(tmp.path(), 512);
+        assert!(live.disk_info_available);
+        assert!(live.total_bytes > 0);
+    }
+}

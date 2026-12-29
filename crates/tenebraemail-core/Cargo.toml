@@ -1,0 +1,65 @@
+[package]
+name = "tenebraemail-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core protocol, cryptography, encrypted cache, MIME, and composer library for TenebraeMail"
+
+[dependencies]
+# Async runtime & networking
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "fs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pki-types = "1"
+rustls-native-certs = "0.8"
+webpki-roots = "0.26"
+futures-util = "0.3"
+
+# Mail protocols
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "smtp-transport", "builder", "hostname", "pool"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots", "json", "gzip"] }
+
+# MIME parsing, building & HTML sanitization
+mail-parser = { version = "1.1", features = ["full_encoding", "serde"] }
+mail-builder = "2.1"
+ammonia = "4"
+mime_guess = "2"
+
+# Encrypted local cache (bundled SQLite for zero external deps on Linux & Windows)
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Cryptography & secret handling
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+zeroize = { version = "1.8", features = ["derive"] }
+rand = "0.8"
+sha2 = "0.10"
+base64 = "0.22"
+hex = "0.4"
+
+# OS Keyring (KWallet / Secret Service on Linux, Credential Manager on Windows)
+keyring = { version = "3.6", default-features = false }
+
+# Serialization & utilities
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+thiserror = "2"
+tracing = "0.1"
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+
+[dev-dependencies]
+tempfile = "3"

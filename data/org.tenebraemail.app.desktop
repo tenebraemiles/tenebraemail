@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TenebraeMail
+GenericName=Email Client
+Comment=Lightweight, secure Rust email client with KDE Frameworks integration and encrypted local cache
+Exec=tenebraemail %u
+Icon=org.tenebraemail.app
+Terminal=false
+Categories=Network;Email;Qt;KDE;
+MimeType=x-scheme-handler/mailto;
+StartupNotify=true

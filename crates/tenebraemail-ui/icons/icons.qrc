@@ -1,0 +1,7 @@
+<RCC>
+  <qresource prefix="/icons">
+    <file>tenebraemail.svg</file>
+    <file>tenebraemail-tray.svg</file>
+    <file>tenebraemail-tray-unread.svg</file>
+  </qresource>
+</RCC>

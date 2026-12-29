@@ -1,0 +1,1171 @@
+use crate::cache::{CachedBodyPayload, EncryptedCache};
+use crate::composer::{
+    build_rfc5322_message, draft_attachment_from_path, prepare_draft,
+    should_warn_missing_attachment, ComposeMode,
+};
+use crate::config::{
+    AccountConfig, AppConfig, AppPaths, AppearanceConfig, CacheConfig, ComposerConfig,
+    SecurityConfig, WindowStateConfig,
+};
+use crate::crypto::SecretManager;
+use crate::error::{MailError, Result};
+use crate::mime::parse_raw_email;
+use crate::models::{
+    AuthMethod, CacheStats, Contact, DraftAttachment, DraftMessage, EmailAddress, Folder,
+    FolderRole, IncomingProtocol, LayoutMode, MessageDetail, MessageEnvelope, MessageFlags,
+    OAuthProviderDescriptor, OAuthTokenBundle, ProviderSettings, ReaderBackground,
+    SecurityMetadata, ThemeDefinition,
+};
+use crate::protocols::{autoconfig, imap, jmap, oauth2, pop3, smtp};
+use crate::sanitize::{sanitize_attachment_filename, sanitize_email_html};
+use crate::theme;
+use chrono::Utc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+pub const LOCAL_WELCOME_ACCOUNT_ID: &str = "local";
+
+/// High-level mail engine orchestrating configuration, OS keyring/crypto,
+/// encrypted local SQLite cache, protocols (IMAP/POP3/SMTP/JMAP), and composer.
+pub struct MailService {
+    paths: AppPaths,
+    config: RwLock<AppConfig>,
+    secrets: RwLock<SecretManager>,
+    cache: RwLock<Option<Arc<EncryptedCache>>>,
+}
+
+impl MailService {
+    /// Opens TenebraeMail using the standard platform config directory:
+    /// - Linux: `$HOME/.config/tenebraemail/` (or `$XDG_CONFIG_HOME/tenebraemail/`)
+    /// - Windows: `%APPDATA%\tenebraemail\`
+    pub fn open_default() -> Result<Self> {
+        let paths = AppPaths::resolve()?;
+        Self::open_at(paths, true)
+    }
+
+    /// Opens TenebraeMail at a specific directory (great for tests or portable mode).
+    pub fn open_at(paths: AppPaths, allow_os_keyring: bool) -> Result<Self> {
+        let config = AppConfig::load_or_create(&paths)?;
+        let cache_dir = paths.ensure_dirs(config.cache.custom_cache_dir.as_deref())?;
+        let secrets = SecretManager::init(paths.vault_file.clone(), allow_os_keyring)?;
+
+        let cache = if !secrets.is_locked() {
+            let cipher = secrets.cipher()?.clone();
+            let opened = match EncryptedCache::open(
+                &cache_dir,
+                cipher.clone(),
+                config.cache.max_size_mb,
+            ) {
+                Ok(c) => c,
+                Err(MailError::Crypto(reason)) => {
+                    // The local mail cache was encrypted with a previous/replaced key (e.g. OS
+                    // keyring reset). Since this is a local cache and accounts live in config.toml,
+                    // safely rebuild the encrypted cache DB rather than crashing on startup.
+                    tracing::warn!(
+                        "Encrypted cache key mismatch ({reason}); rebuilding local encrypted cache database"
+                    );
+                    for name in ["mail_cache.db", "mail_cache.db-wal", "mail_cache.db-shm"] {
+                        let p = cache_dir.join(name);
+                        if p.exists() {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                    EncryptedCache::open(&cache_dir, cipher, config.cache.max_size_mb)?
+                }
+                Err(e) => return Err(e),
+            };
+            Some(Arc::new(opened))
+        } else {
+            None
+        };
+
+        let svc = Self {
+            paths,
+            config: RwLock::new(config),
+            secrets: RwLock::new(secrets),
+            cache: RwLock::new(cache),
+        };
+
+        // Seed helpful encrypted welcome email if unlocked and no accounts exist yet.
+        if !svc.is_locked() && svc.accounts().is_empty() {
+            let _ = svc.seed_welcome_message();
+        }
+        Ok(svc)
+    }
+
+    pub fn paths(&self) -> &AppPaths {
+        &self.paths
+    }
+
+    pub fn config_snapshot(&self) -> AppConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.secrets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_locked()
+    }
+
+    pub fn keyring_backend_name(&self) -> String {
+        self.secrets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .backend()
+            .display_name()
+    }
+
+    fn require_cache(&self) -> Result<Arc<EncryptedCache>> {
+        self.cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(MailError::VaultLocked)
+    }
+
+    /// Unlocks a master-password-protected vault and opens the encrypted local cache.
+    pub fn unlock_vault(&self, password: &str) -> Result<()> {
+        let cipher = {
+            let mut secrets = self.secrets.write().unwrap_or_else(|e| e.into_inner());
+            secrets.unlock_with_master_password(password)?;
+            secrets.cipher()?.clone()
+        };
+        let cfg = self.config_snapshot();
+        let cache_dir = self
+            .paths
+            .ensure_dirs(cfg.cache.custom_cache_dir.as_deref())?;
+        let opened = Arc::new(EncryptedCache::open(
+            &cache_dir,
+            cipher,
+            cfg.cache.max_size_mb,
+        )?);
+        *self.cache.write().unwrap_or_else(|e| e.into_inner()) = Some(opened);
+        Ok(())
+    }
+
+    /// Enables Argon2id master-password protection for the local encryption key.
+    pub fn enable_master_password(&self, new_password: &str) -> Result<()> {
+        {
+            let mut secrets = self.secrets.write().unwrap_or_else(|e| e.into_inner());
+            secrets.enable_master_password(new_password)?;
+        }
+        let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+        cfg.security.master_password_enabled = true;
+        cfg.save(&self.paths)?;
+        Ok(())
+    }
+
+    // --- Accounts ---
+
+    pub fn accounts(&self) -> Vec<AccountConfig> {
+        self.config_snapshot().accounts
+    }
+
+    pub async fn autodiscover(&self, email: &str) -> Result<ProviderSettings> {
+        autoconfig::autodiscover(email).await
+    }
+
+    pub fn add_or_update_account(
+        &self,
+        mut account: AccountConfig,
+        secret: Option<&str>,
+    ) -> Result<AccountConfig> {
+        if account.id.trim().is_empty() {
+            account.id = uuid::Uuid::new_v4().to_string();
+        }
+        if account.username.trim().is_empty() {
+            account.username = account.email.clone();
+        }
+        account.validate()?;
+
+        if let Some(sec) = secret {
+            if !sec.is_empty() {
+                let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+                secrets.set_account_secret(&account.id, sec)?;
+            }
+        }
+
+        {
+            let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = cfg.find_account_mut(&account.id) {
+                *existing = account.clone();
+            } else {
+                cfg.accounts.push(account.clone());
+            }
+            cfg.save(&self.paths)?;
+        }
+
+        if let Ok(cache) = self.require_cache() {
+            cache.ensure_default_folders(&account.id)?;
+        }
+        Ok(account)
+    }
+
+    pub fn delete_account(&self, account_id: &str) -> Result<()> {
+        {
+            let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+            cfg.accounts.retain(|a| a.id != account_id);
+            cfg.save(&self.paths)?;
+        }
+        {
+            let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+            let _ = secrets.delete_account_secret(account_id);
+        }
+        if let Ok(cache) = self.require_cache() {
+            cache.delete_account_data(account_id)?;
+        }
+        Ok(())
+    }
+
+    /// Updates the automatic new-mail check interval (in seconds; 0 = manual only) for one account.
+    pub fn set_account_check_interval(
+        &self,
+        account_id: &str,
+        interval_secs: u64,
+    ) -> Result<AccountConfig> {
+        let clamped = if interval_secs == 0 {
+            0
+        } else {
+            interval_secs.clamp(60, 86_400)
+        };
+        let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+        let account = cfg
+            .find_account_mut(account_id)
+            .ok_or_else(|| MailError::NotFound(format!("Account {account_id}")))?;
+        account.check_interval_secs = clamped;
+        let updated = account.clone();
+        cfg.save(&self.paths)?;
+        Ok(updated)
+    }
+
+    /// Tests both incoming (IMAP/POP3/JMAP) and outgoing (SMTP) connections.
+    pub async fn test_account_connection(
+        &self,
+        account: &AccountConfig,
+        secret_override: Option<&str>,
+    ) -> Result<String> {
+        account.validate()?;
+        let secret = match secret_override {
+            Some(s) if !s.is_empty() => {
+                if let Ok(bundle) = serde_json::from_str::<OAuthTokenBundle>(s) {
+                    bundle.access_token
+                } else {
+                    s.to_string()
+                }
+            }
+            _ => self.resolve_account_secret(account).await?,
+        };
+        let strict_tls = self.config_snapshot().security.strict_tls;
+
+        let in_msg = match account.incoming_protocol {
+            IncomingProtocol::Imap => imap::test_connection(account, &secret, strict_tls).await?,
+            IncomingProtocol::Pop3 => pop3::test_connection(account, &secret, strict_tls).await?,
+            IncomingProtocol::Jmap => jmap::test_connection(account, &secret, strict_tls).await?,
+        };
+
+        if account.incoming_protocol == IncomingProtocol::Jmap && account.smtp_host.trim().is_empty()
+        {
+            return Ok(in_msg);
+        }
+
+        let out_msg = smtp::test_connection(account, &secret, strict_tls).await?;
+        Ok(format!("{in_msg}\n{out_msg}"))
+    }
+
+    pub fn oauth_providers(&self) -> Vec<OAuthProviderDescriptor> {
+        oauth2::known_oauth_providers()
+    }
+
+    /// Persists an `OAuthTokenBundle` securely inside the OS Keyring / encrypted vault.
+    pub fn store_oauth_bundle(&self, account_id: &str, bundle: &OAuthTokenBundle) -> Result<()> {
+        let serialized = serde_json::to_string(bundle)?;
+        let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+        secrets.set_account_secret(account_id, &serialized)
+    }
+
+    /// Resolves an account's password or valid OAuth2 access token, transparently refreshing
+    /// expired OAuth2 tokens via `refresh_token` and updating the OS Keyring / vault.
+    pub async fn resolve_account_secret(&self, account: &AccountConfig) -> Result<String> {
+        let stored = self
+            .get_account_secret(&account.id)?
+            .ok_or_else(|| {
+                MailError::Keyring(format!("No credentials stored for {}", account.email))
+            })?;
+
+        if account.auth_method == AuthMethod::OAuth2 {
+            if let Ok(bundle) = serde_json::from_str::<OAuthTokenBundle>(&stored) {
+                if bundle.needs_refresh() {
+                    let strict_tls = self.config_snapshot().security.strict_tls;
+                    let refreshed = oauth2::refresh_access_token(&bundle, strict_tls).await?;
+                    let _ = self.store_oauth_bundle(&account.id, &refreshed);
+                    return Ok(refreshed.access_token);
+                }
+                return Ok(bundle.access_token);
+            }
+        }
+        Ok(stored)
+    }
+
+    fn get_account_secret(&self, account_id: &str) -> Result<Option<String>> {
+        let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+        Ok(secrets
+            .get_account_secret(account_id)?
+            .map(|z| z.to_string()))
+    }
+
+    // --- Folders & Sync ---
+
+    pub fn list_folders(&self, account_id: &str) -> Result<Vec<Folder>> {
+        let cache = self.require_cache()?;
+        cache.ensure_default_folders(account_id)
+    }
+
+    /// Synchronizes folders and messages for an account across IMAP, POP3, or JMAP.
+    /// Returns the number of newly fetched messages.
+    pub async fn sync_account(&self, account_id: &str, max_fetch: usize) -> Result<usize> {
+        if account_id == LOCAL_WELCOME_ACCOUNT_ID {
+            return Ok(0);
+        }
+        let cfg = self.config_snapshot();
+        let account = cfg
+            .find_account(account_id)
+            .cloned()
+            .ok_or_else(|| MailError::NotFound(format!("Account '{account_id}' not found")))?;
+        let secret = self.resolve_account_secret(&account).await?;
+        let cache = self.require_cache()?;
+        let strict_tls = cfg.security.strict_tls;
+        let cache_atts = cfg.cache.cache_attachments;
+        let max_att_bytes = cfg.cache.max_single_attachment_mb * 1024 * 1024;
+
+        let mut fetched_count = 0usize;
+
+        match account.incoming_protocol {
+            IncomingProtocol::Imap => {
+                let (remote_folders, msgs) = imap::sync_account_single_session(
+                    &account,
+                    &secret,
+                    max_fetch,
+                    strict_tls,
+                    |folder_id| {
+                        cache
+                            .highest_numeric_uid(&account.id, folder_id)
+                            .unwrap_or(0)
+                    },
+                )
+                .await?;
+                cache.sync_remote_folder_list(&account.id, &remote_folders)?;
+                for m in msgs {
+                    cache.upsert_message(
+                        &m.envelope,
+                        Some(&m.body),
+                        &m.attachments,
+                        cache_atts,
+                        max_att_bytes,
+                    )?;
+                    fetched_count += 1;
+                }
+                // Apply authoritative server UNSEEN counts reported by STATUS (e.g. Gmail's All Mail).
+                for rf in &remote_folders {
+                    if rf.role == FolderRole::Archive && (rf.total_count > 0 || rf.unread_count > 0)
+                    {
+                        let _ = cache.set_folder_counts(&rf.id, rf.total_count, rf.unread_count);
+                    }
+                }
+            }
+            IncomingProtocol::Pop3 => {
+                let folders = cache.ensure_default_folders(&account.id)?;
+                let inbox = folders
+                    .into_iter()
+                    .find(|f| f.role == FolderRole::Inbox)
+                    .ok_or_else(|| MailError::Cache("Missing Inbox folder".into()))?;
+
+                let fetched = pop3::fetch_new_messages(
+                    &account,
+                    &secret,
+                    &inbox.id,
+                    max_fetch,
+                    strict_tls,
+                    |uidl| cache.is_pop3_uidl_seen(&account.id, uidl).unwrap_or(false),
+                )
+                .await?;
+
+                for (uidl, m) in fetched {
+                    cache.upsert_message(
+                        &m.envelope,
+                        Some(&m.body),
+                        &m.attachments,
+                        cache_atts,
+                        max_att_bytes,
+                    )?;
+                    cache.mark_pop3_uidl_seen(&account.id, &uidl)?;
+                    fetched_count += 1;
+                }
+            }
+            IncomingProtocol::Jmap => {
+                let remote_folders = jmap::list_folders(&account, &secret, strict_tls).await?;
+                for folder in &remote_folders {
+                    cache.upsert_folder(folder)?;
+                }
+                let folders = cache.list_folders(&account.id)?;
+                for folder in folders.iter().filter(|f| {
+                    matches!(f.role, FolderRole::Inbox | FolderRole::Sent)
+                }) {
+                    let msgs = jmap::fetch_folder_messages(
+                        &account,
+                        &secret,
+                        folder,
+                        max_fetch,
+                        strict_tls,
+                    )
+                    .await?;
+                    for m in msgs {
+                        cache.upsert_message(
+                            &m.envelope,
+                            Some(&m.body),
+                            &m.attachments,
+                            cache_atts,
+                            max_att_bytes,
+                        )?;
+                        fetched_count += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(fetched_count)
+    }
+
+    /// Synchronizes a specific folder on demand (e.g. when opening Spam, Trash, Archive, or a custom label).
+    pub async fn sync_folder(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+        max_fetch: usize,
+    ) -> Result<usize> {
+        if account_id == LOCAL_WELCOME_ACCOUNT_ID {
+            return Ok(0);
+        }
+        let cfg = self.config_snapshot();
+        let account = cfg
+            .find_account(account_id)
+            .cloned()
+            .ok_or_else(|| MailError::NotFound(format!("Account '{account_id}' not found")))?;
+        let cache = self.require_cache()?;
+        let Some(folder) = cache
+            .list_folders(account_id)?
+            .into_iter()
+            .find(|f| f.id == folder_id && f.selectable)
+        else {
+            return Ok(0);
+        };
+        let secret = self.resolve_account_secret(&account).await?;
+        let strict_tls = cfg.security.strict_tls;
+        let cache_atts = cfg.cache.cache_attachments;
+        let max_att_bytes = cfg.cache.max_single_attachment_mb * 1024 * 1024;
+
+        let msgs = match account.incoming_protocol {
+            IncomingProtocol::Imap => {
+                let since_uid = cache.highest_numeric_uid(&account.id, &folder.id)?;
+                imap::fetch_folder_messages(
+                    &account,
+                    &secret,
+                    &folder,
+                    since_uid,
+                    max_fetch,
+                    strict_tls,
+                )
+                .await?
+            }
+            IncomingProtocol::Jmap => {
+                jmap::fetch_folder_messages(&account, &secret, &folder, max_fetch, strict_tls)
+                    .await?
+            }
+            IncomingProtocol::Pop3 => return Ok(0),
+        };
+
+        let mut count = 0usize;
+        for m in msgs {
+            cache.upsert_message(
+                &m.envelope,
+                Some(&m.body),
+                &m.attachments,
+                cache_atts,
+                max_att_bytes,
+            )?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    // --- Messages & Attachments ---
+
+    pub fn list_messages(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<MessageEnvelope>> {
+        let cache = self.require_cache()?;
+        cache.list_messages(account_id, folder_id, limit, offset)
+    }
+
+    pub fn search_messages(
+        &self,
+        account_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageEnvelope>> {
+        let cache = self.require_cache()?;
+        cache.search_messages(account_id, query, limit)
+    }
+
+    /// Returns a decrypted, sanitized `MessageDetail` safe for rendering in the UI.
+    pub fn get_message_detail(
+        &self,
+        message_id: &str,
+        allow_remote_images: bool,
+    ) -> Result<Option<MessageDetail>> {
+        let cache = self.require_cache()?;
+        let Some((envelope, body_opt, attachments)) = cache.get_message(message_id)? else {
+            return Ok(None);
+        };
+        let sec = self.config_snapshot().security;
+        let block_images = sec.block_remote_images && !allow_remote_images;
+
+        let (text_body, html_body_sanitized, has_blocked_remote_images, raw_html_available) =
+            match body_opt {
+                Some(payload) => {
+                    let raw_html_available = payload.raw_html_body.is_some();
+                    let (sanitized, blocked) = match payload.raw_html_body {
+                        Some(mut raw) => {
+                            // Inline cached `cid:` raster images as `data:image/...;base64,...`
+                            // so Qt renders genuine embedded email images safely without network access.
+                            for att in &attachments {
+                                if att.is_inline && att.is_cached {
+                                    if let Some(ref cid) = att.content_id {
+                                        let ct = att.content_type.to_ascii_lowercase();
+                                        if matches!(
+                                            ct.as_str(),
+                                            "image/png"
+                                                | "image/jpeg"
+                                                | "image/jpg"
+                                                | "image/gif"
+                                                | "image/webp"
+                                        ) {
+                                            if let Ok(Some((_, bytes))) =
+                                                cache.get_attachment_data(&att.id)
+                                            {
+                                                use base64::engine::general_purpose::STANDARD as B64;
+                                                use base64::Engine;
+                                                let data_uri =
+                                                    format!("data:{ct};base64,{}", B64.encode(&bytes));
+                                                raw = raw.replace(&format!("cid:{cid}"), &data_uri);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let res =
+                                sanitize_email_html(&raw, block_images, sec.strip_tracking_params);
+                            (Some(res.html), res.blocked_remote_images)
+                        }
+                        None => (None, false),
+                    };
+                    (payload.text_body, sanitized, blocked, raw_html_available)
+                }
+                None => (None, None, false, false),
+            };
+
+        Ok(Some(MessageDetail {
+            envelope,
+            text_body,
+            html_body_sanitized,
+            has_blocked_remote_images,
+            raw_html_available,
+            attachments,
+        }))
+    }
+
+    /// Updates message flags locally (propagating across Gmail label siblings) and
+    /// synchronizes remotely on IMAP accounts, checking `[Gmail]/All Mail` unread count
+    /// for changes right after marking read/unread.
+    pub async fn set_message_flags(&self, message_id: &str, flags: MessageFlags) -> Result<()> {
+        let cache = self.require_cache()?;
+        let msg_info = cache.get_message(message_id)?;
+        cache.update_flags(message_id, flags)?;
+
+        if let Some((env, _, _)) = msg_info {
+            let cfg = self.config_snapshot();
+            if let Some(account) = cfg.find_account(&env.account_id) {
+                if account.incoming_protocol == IncomingProtocol::Imap {
+                    if let Ok(secret) = self.resolve_account_secret(account).await {
+                        let account_folders = cache.list_folders(&account.id)?;
+                        let remote_folder = account_folders
+                            .iter()
+                            .find(|f| f.id == env.folder_id)
+                            .map(|f| f.remote_path.clone())
+                            .unwrap_or_else(|| "INBOX".to_string());
+
+                        // On Gmail (or IMAP accounts with an All Mail / Archive folder), check
+                        // All Mail (and Inbox when toggling inside All Mail) for updated unread counts.
+                        let mut status_targets: Vec<(String, String)> = Vec::new();
+                        let is_gmail = account
+                            .incoming_host
+                            .to_ascii_lowercase()
+                            .contains("gmail.com")
+                            || account.oauth_provider.as_deref() == Some("google")
+                            || account_folders.iter().any(|f| {
+                                let p = f.remote_path.to_ascii_lowercase();
+                                p.starts_with("[gmail]/") || p.starts_with("[google mail]/")
+                            });
+
+                        if is_gmail {
+                            for f in &account_folders {
+                                if !f.selectable {
+                                    continue;
+                                }
+                                let is_all_mail = f.role == FolderRole::Archive
+                                    || f.remote_path.to_ascii_lowercase().contains("all mail")
+                                    || f.remote_path.to_ascii_lowercase().contains("todos");
+                                let is_inbox_when_editing_elsewhere =
+                                    f.role == FolderRole::Inbox && f.remote_path != remote_folder;
+                                if is_all_mail || is_inbox_when_editing_elsewhere {
+                                    status_targets.push((f.id.clone(), f.remote_path.clone()));
+                                }
+                            }
+                        }
+
+                        let remote_status_paths: Vec<String> =
+                            status_targets.iter().map(|(_, rp)| rp.clone()).collect();
+
+                        if let Ok(updated) = imap::update_remote_flags_and_check_status(
+                            account,
+                            &secret,
+                            &remote_folder,
+                            &env.remote_uid,
+                            flags,
+                            &remote_status_paths,
+                            cfg.security.strict_tls,
+                        )
+                        .await
+                        {
+                            for (remote_path, total, unseen) in updated {
+                                if let Some((fid, _)) =
+                                    status_targets.iter().find(|(_, rp)| rp == &remote_path)
+                                {
+                                    tracing::info!(
+                                        "Updated Gmail folder '{}' unread count after flag change: {unseen} unread / {total} total",
+                                        remote_path
+                                    );
+                                    let _ = cache.set_folder_counts(fid, total, unseen);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_message_pinned(&self, message_id: &str, pinned: bool) -> Result<()> {
+        self.require_cache()?.set_pinned(message_id, pinned)
+    }
+
+    pub fn move_message(&self, message_id: &str, target_folder_id: &str) -> Result<()> {
+        self.require_cache()?
+            .move_message(message_id, target_folder_id)
+    }
+
+    pub async fn delete_message(&self, message_id: &str) -> Result<()> {
+        let cache = self.require_cache()?;
+        if let Some((env, _, _)) = cache.get_message(message_id)? {
+            let folders = cache.list_folders(&env.account_id)?;
+            let trash = folders.iter().find(|f| f.role == FolderRole::Trash);
+            if let Some(trash_folder) = trash {
+                if env.folder_id != trash_folder.id {
+                    cache.move_message(message_id, &trash_folder.id)?;
+                    return Ok(());
+                }
+            }
+        }
+        cache.delete_message(message_id)
+    }
+
+    /// Saves a cached attachment to `dest_dir` using a sanitized filename.
+    pub fn save_attachment(&self, attachment_id: &str, dest_dir: &Path) -> Result<PathBuf> {
+        let cache = self.require_cache()?;
+        let (meta, data) = cache
+            .get_attachment_data(attachment_id)?
+            .ok_or_else(|| MailError::NotFound("Attachment payload is not cached locally".into()))?;
+        let safe_name = sanitize_attachment_filename(&meta.filename);
+        let dest_path = dest_dir.join(safe_name);
+        std::fs::write(&dest_path, data)?;
+        Ok(dest_path)
+    }
+
+    // --- Composer & Sending ---
+
+    pub fn prepare_compose(
+        &self,
+        mode: ComposeMode,
+        account_id: Option<&str>,
+        original_message_id: Option<&str>,
+    ) -> Result<DraftMessage> {
+        let cfg = self.config_snapshot();
+        let account = account_id
+            .and_then(|id| cfg.find_account(id))
+            .or_else(|| cfg.accounts.first())
+            .cloned()
+            .unwrap_or_else(|| AccountConfig {
+                id: LOCAL_WELCOME_ACCOUNT_ID.to_string(),
+                display_name: "TenebraeMail User".to_string(),
+                email: "user@example.com".to_string(),
+                username: "user@example.com".to_string(),
+                incoming_protocol: IncomingProtocol::Imap,
+                incoming_host: String::new(),
+                incoming_port: 993,
+                incoming_tls: crate::models::TlsMode::ImplicitTls,
+                jmap_url: None,
+                smtp_host: String::new(),
+                smtp_port: 465,
+                smtp_tls: crate::models::TlsMode::ImplicitTls,
+                auth_method: crate::models::AuthMethod::Password,
+                oauth_provider: None,
+                oauth_client_id: None,
+                oauth_auth_url: None,
+                oauth_token_url: None,
+                reply_to: None,
+                signature_plain: String::new(),
+                signature_html: String::new(),
+                signature_above_quote: true,
+                check_interval_secs: 300,
+                pop3_leave_on_server: true,
+                sync_sent_folder: true,
+                enabled: true,
+            });
+
+        let orig = match original_message_id {
+            Some(id) => self.get_message_detail(id, false)?,
+            None => None,
+        };
+
+        Ok(prepare_draft(
+            mode,
+            &account,
+            orig.as_ref(),
+            cfg.composer.default_html,
+            cfg.composer.request_read_receipt_default,
+        ))
+    }
+
+    pub fn inspect_draft_attachment(&self, path: &Path, is_inline: bool) -> Result<DraftAttachment> {
+        draft_attachment_from_path(path, is_inline)
+    }
+
+    pub fn check_attachment_reminder(&self, draft: &DraftMessage) -> bool {
+        self.config_snapshot().security.attachment_reminder && should_warn_missing_attachment(draft)
+    }
+
+    pub fn save_draft(&self, mut draft: DraftMessage) -> Result<DraftMessage> {
+        if draft.id.trim().is_empty() {
+            draft.id = uuid::Uuid::new_v4().to_string();
+        }
+        draft.updated_at = Utc::now();
+        self.require_cache()?.save_draft(&draft)?;
+        Ok(draft)
+    }
+
+    pub fn list_drafts(&self, account_id: Option<&str>) -> Result<Vec<DraftMessage>> {
+        self.require_cache()?.list_drafts(account_id)
+    }
+
+    pub fn delete_draft(&self, draft_id: &str) -> Result<()> {
+        self.require_cache()?.delete_draft(draft_id)
+    }
+
+    pub fn autocomplete_contacts(&self, prefix: &str, limit: usize) -> Result<Vec<Contact>> {
+        self.require_cache()?.search_contacts(prefix, limit)
+    }
+
+    /// Validates, builds, and sends a composed draft over SMTP (or JMAP), archives a copy
+    /// in the local encrypted Sent folder (and remote IMAP Sent if enabled), and removes the draft.
+    pub async fn send_draft(&self, draft: &DraftMessage) -> Result<String> {
+        let cfg = self.config_snapshot();
+        let account = cfg
+            .find_account(&draft.account_id)
+            .cloned()
+            .ok_or_else(|| {
+                MailError::Validation(
+                    "Please configure a mail account before sending messages".to_string(),
+                )
+            })?;
+        let secret = self.resolve_account_secret(&account).await?;
+
+        let built = build_rfc5322_message(draft, &account)?;
+
+        if account.incoming_protocol == IncomingProtocol::Jmap
+            && account.smtp_host.trim().is_empty()
+        {
+            let plain = if draft.is_html {
+                crate::sanitize::html_to_plain_text(&draft.html_body)
+            } else {
+                draft.plain_body.clone()
+            };
+            jmap::send_email(
+                &account,
+                &secret,
+                &built,
+                &draft.subject,
+                &plain,
+                cfg.security.strict_tls,
+            )
+            .await?;
+        } else {
+            smtp::send_email(&account, &secret, &built, cfg.security.strict_tls).await?;
+        }
+
+        // Cache sent copy locally (encrypted) & record contacts.
+        if let Ok(cache) = self.require_cache() {
+            let folders = cache.ensure_default_folders(&account.id)?;
+            if let Some(sent_folder) = folders.iter().find(|f| f.role == FolderRole::Sent) {
+                let uid = format!("local-sent-{}", uuid::Uuid::new_v4());
+                if let Ok(parsed) = parse_raw_email(
+                    &account.id,
+                    &sent_folder.id,
+                    &uid,
+                    &built.raw_rfc5322,
+                    MessageFlags {
+                        seen: true,
+                        ..Default::default()
+                    },
+                    true,
+                ) {
+                    let _ = cache.upsert_message(
+                        &parsed.envelope,
+                        Some(&parsed.body),
+                        &parsed.attachments,
+                        cfg.cache.cache_attachments,
+                        cfg.cache.max_single_attachment_mb * 1024 * 1024,
+                    );
+                }
+
+                // Optionally append to remote IMAP Sent folder.
+                if account.incoming_protocol == IncomingProtocol::Imap && account.sync_sent_folder {
+                    let _ = imap::append_message(
+                        &account,
+                        &secret,
+                        &sent_folder.remote_path,
+                        &built.raw_rfc5322,
+                        "(\\Seen)",
+                        cfg.security.strict_tls,
+                    )
+                    .await;
+                }
+            }
+
+            for r in &built.recipients {
+                let _ = cache.record_contact(r.name.as_deref(), &r.address);
+            }
+            let _ = cache.delete_draft(&draft.id);
+        }
+
+        Ok(built.message_id)
+    }
+
+    // --- Cache & Settings ---
+
+    pub fn cache_stats(&self) -> Result<CacheStats> {
+        self.require_cache()?.stats()
+    }
+
+    pub fn check_cache_disk_space(&self, requested_max_mb: u64) -> crate::cache::CacheDiskCheck {
+        let cache_dir = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            cfg.cache
+                .custom_cache_dir
+                .clone()
+                .unwrap_or_else(|| self.paths.default_cache_dir.clone())
+        };
+        crate::cache::evaluate_cache_disk_space(&cache_dir, requested_max_mb)
+    }
+
+    pub fn set_cache_max_mb(&self, max_size_mb: u64) -> Result<CacheStats> {
+        let clamped = CacheConfig::clamp_max_size_mb(max_size_mb);
+        {
+            let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+            cfg.cache.max_size_mb = clamped;
+            cfg.save(&self.paths)?;
+        }
+        self.require_cache()?.set_max_size_mb(clamped)
+    }
+
+    pub fn compact_cache(&self) -> Result<CacheStats> {
+        self.require_cache()?.compact()
+    }
+
+    pub fn clear_cache(&self) -> Result<CacheStats> {
+        self.require_cache()?.clear_mail_cache()
+    }
+
+    pub fn update_security_config(&self, security: SecurityConfig) -> Result<()> {
+        let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+        cfg.security = security;
+        cfg.save(&self.paths)
+    }
+
+    pub fn update_composer_config(&self, composer: ComposerConfig) -> Result<()> {
+        let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+        cfg.composer = composer;
+        cfg.save(&self.paths)
+    }
+
+    // --- Themes & Workspace Layouts ---
+
+    pub fn list_themes(&self) -> Vec<ThemeDefinition> {
+        theme::list_all_themes(&self.paths.themes_dir)
+    }
+
+    pub fn active_theme(&self) -> ThemeDefinition {
+        let cfg = self.config_snapshot();
+        theme::resolve_active_theme(&self.paths.themes_dir, &cfg.appearance)
+    }
+
+    pub fn update_appearance_config(&self, appearance: AppearanceConfig) -> Result<ThemeDefinition> {
+        {
+            let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+            cfg.appearance = appearance.clone();
+            cfg.save(&self.paths)?;
+        }
+        Ok(theme::resolve_active_theme(
+            &self.paths.themes_dir,
+            &appearance,
+        ))
+    }
+
+    pub fn set_theme(&self, theme_id: &str) -> Result<ThemeDefinition> {
+        let mut appearance = self.config_snapshot().appearance;
+        appearance.theme_id = theme_id.trim().to_string();
+        self.update_appearance_config(appearance)
+    }
+
+    pub fn set_layout_mode(&self, layout_mode: LayoutMode) -> Result<AppearanceConfig> {
+        let mut appearance = self.config_snapshot().appearance;
+        appearance.layout_mode = layout_mode;
+        self.update_appearance_config(appearance.clone())?;
+        Ok(appearance)
+    }
+
+    pub fn set_reader_background(&self, bg: ReaderBackground) -> Result<AppearanceConfig> {
+        let mut appearance = self.config_snapshot().appearance;
+        appearance.reader_background = bg;
+        self.update_appearance_config(appearance.clone())?;
+        Ok(appearance)
+    }
+
+    pub fn update_window_state(&self, state: WindowStateConfig) -> Result<()> {
+        let clamped = state.clamped();
+        let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+        if cfg.window_state == clamped {
+            return Ok(());
+        }
+        cfg.window_state = clamped;
+        cfg.save(&self.paths)
+    }
+
+    fn seed_welcome_message(&self) -> Result<()> {
+        let cache = self.require_cache()?;
+        let folders = cache.ensure_default_folders(LOCAL_WELCOME_ACCOUNT_ID)?;
+        let Some(inbox) = folders.into_iter().find(|f| f.role == FolderRole::Inbox) else {
+            return Ok(());
+        };
+        if !cache
+            .list_messages(LOCAL_WELCOME_ACCOUNT_ID, &inbox.id, 1, 0)?
+            .is_empty()
+        {
+            return Ok(());
+        }
+
+        let msg_id = format!("{LOCAL_WELCOME_ACCOUNT_ID}:{}:welcome-1", inbox.id);
+        let env = MessageEnvelope {
+            id: msg_id,
+            account_id: LOCAL_WELCOME_ACCOUNT_ID.to_string(),
+            folder_id: inbox.id.clone(),
+            remote_uid: "welcome-1".to_string(),
+            message_id_header: Some("<welcome@tenebraemail.local>".to_string()),
+            in_reply_to: None,
+            references: Vec::new(),
+            subject: "Welcome to TenebraeMail — Lightweight, Secure Rust Mail".to_string(),
+            from: vec![EmailAddress::new(
+                Some("TenebraeMail".to_string()),
+                "welcome@tenebraemail.local",
+            )],
+            to: vec![EmailAddress::new(
+                Some("You".to_string()),
+                "user@localhost",
+            )],
+            cc: Vec::new(),
+            reply_to: Vec::new(),
+            date: Utc::now(),
+            snippet: "Your local mail cache is encrypted with XChaCha20-Poly1305. Add an IMAP, POP3, or JMAP account to get started.".to_string(),
+            flags: MessageFlags {
+                seen: false,
+                flagged: true,
+                ..Default::default()
+            },
+            has_attachments: false,
+            has_body_cached: true,
+            size_bytes: 1850,
+            is_pinned: true,
+            security: SecurityMetadata {
+                spf: Some("pass".to_string()),
+                dkim: Some("pass".to_string()),
+                dmarc: Some("pass".to_string()),
+                tls_encrypted: true,
+            },
+        };
+
+        let html = format!(
+            "<h2>Welcome to TenebraeMail</h2>\
+             <p>TenebraeMail is a lightweight, security-first email client written in <b>Rust</b> with native <b>KDE Frameworks 6 / Kirigami</b> integration for Linux and Windows.</p>\
+             <ul>\
+               <li><b>Protocols:</b> IMAP4rev1 (TLS/STARTTLS), POP3 (TLS/STLS), JMAP (RFC 8620/8621), and SMTP Submission.</li>\
+               <li><b>Encrypted Local Cache:</b> All cached emails, attachments, drafts, and contacts are encrypted at rest using <code>XChaCha20-Poly1305</code> with user-configurable size limits and automatic LRU eviction.</li>\
+               <li><b>Privacy &amp; Security:</b> Strict TLS 1.2/1.3 verification, OS Keyring credential storage (KWallet / Secret Service / Windows Credential Manager), HTML sanitization, tracking-parameter stripping, and remote image blocking by default.</li>\
+               <li><b>Full Mail Composer:</b> Rich HTML &amp; Plain Text editing, formatting toolbar, CC/BCC/Reply-To, file attachments, inline images, signatures, priority, read receipts, draft auto-save, and missing-attachment detection.</li>\
+             </ul>\
+             <p><b>Configuration directory:</b> <code>{}</code></p>\
+             <p>Click <b>Add Account</b> in the sidebar to connect your mailbox.</p>",
+            self.paths.config_dir.display()
+        );
+        let text = crate::sanitize::html_to_plain_text(&html);
+        let body = CachedBodyPayload {
+            text_body: Some(text),
+            raw_html_body: Some(html),
+        };
+        cache.upsert_message(&env, Some(&body), &[], true, 10 * 1024 * 1024)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AuthMethod, TlsMode};
+
+    #[test]
+    fn service_lifecycle_cache_resize_and_drafts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_config_dir(tmp.path().join("tenebraemail"));
+        let svc = MailService::open_at(paths, false).unwrap();
+
+        // Welcome message seeded cleanly.
+        let folders = svc.list_folders(LOCAL_WELCOME_ACCOUNT_ID).unwrap();
+        let inbox = folders.iter().find(|f| f.role == FolderRole::Inbox).unwrap();
+        let msgs = svc
+            .list_messages(LOCAL_WELCOME_ACCOUNT_ID, &inbox.id, 20, 0)
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].subject.contains("Welcome to TenebraeMail"));
+
+        // Resize user-configurable encrypted cache limit.
+        let stats = svc.set_cache_max_mb(256).unwrap();
+        assert_eq!(stats.max_size_mb, 256);
+        assert_eq!(svc.config_snapshot().cache.max_size_mb, 256);
+
+        // Add account & verify password is NEVER written to config.toml!
+        let acct = AccountConfig {
+            id: String::new(),
+            display_name: "Test User".into(),
+            email: "test@example.com".into(),
+            username: "test@example.com".into(),
+            incoming_protocol: IncomingProtocol::Imap,
+            incoming_host: "imap.example.com".into(),
+            incoming_port: 993,
+            incoming_tls: TlsMode::ImplicitTls,
+            jmap_url: None,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            auth_method: AuthMethod::Password,
+            oauth_provider: None,
+            oauth_client_id: None,
+            oauth_auth_url: None,
+            oauth_token_url: None,
+            reply_to: None,
+            signature_plain: "Cheers".into(),
+            signature_html: String::new(),
+            signature_above_quote: true,
+            check_interval_secs: 300,
+            pop3_leave_on_server: true,
+            sync_sent_folder: true,
+            enabled: true,
+        };
+        let saved = svc
+            .add_or_update_account(acct, Some("TOP_SECRET_PASSWORD_123"))
+            .unwrap();
+        let raw_cfg = std::fs::read_to_string(&svc.paths().config_file).unwrap();
+        assert!(!raw_cfg.contains("TOP_SECRET_PASSWORD_123"));
+
+        // Save and reload encrypted draft.
+        let mut draft = svc
+            .prepare_compose(ComposeMode::New, Some(&saved.id), None)
+            .unwrap();
+        draft.to = vec!["peer@example.com".into()];
+        draft.subject = "Draft Subject".into();
+        draft.html_body = "<p>Hello world</p>".into();
+        let saved_draft = svc.save_draft(draft).unwrap();
+        let all_drafts = svc.list_drafts(Some(&saved.id)).unwrap();
+        assert_eq!(all_drafts.len(), 1);
+        assert_eq!(all_drafts[0].id, saved_draft.id);
+
+        // Theme & layout switching persisted in config.toml.
+        let theme = svc.set_theme("tenebrae_obsidian").unwrap();
+        assert_eq!(theme.id, "tenebrae_obsidian");
+        assert!(theme.is_dark);
+
+        let appearance = svc.set_layout_mode(LayoutMode::HorizontalSplit).unwrap();
+        assert_eq!(appearance.layout_mode, LayoutMode::HorizontalSplit);
+        assert_eq!(
+            svc.config_snapshot().appearance.layout_mode,
+            LayoutMode::HorizontalSplit
+        );
+
+        // OAuth2 token bundle stored in encrypted vault, never in config.toml.
+        let bundle = OAuthTokenBundle {
+            provider_id: "google".into(),
+            access_token: "ya29.SUPER_SECRET_ACCESS_TOKEN".into(),
+            refresh_token: Some("1//SUPER_SECRET_REFRESH".into()),
+            expires_at_ts: Some(Utc::now().timestamp() + 3600),
+            token_url: "https://oauth2.googleapis.com/token".into(),
+            client_id: "cid-123".into(),
+            client_secret: None,
+            scope: Some("https://mail.google.com/".into()),
+            email_hint: Some("test@gmail.com".into()),
+        };
+        svc.store_oauth_bundle(&saved.id, &bundle).unwrap();
+        let cfg_text = std::fs::read_to_string(&svc.paths().config_file).unwrap();
+        assert!(!cfg_text.contains("SUPER_SECRET_ACCESS_TOKEN"));
+        assert!(!cfg_text.contains("SUPER_SECRET_REFRESH"));
+    }
+
+    #[test]
+    fn recovers_gracefully_from_stale_cache_key_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_config_dir(tmp.path().join("tenebraemail"));
+        {
+            let svc = MailService::open_at(paths.clone(), false).unwrap();
+            assert!(!svc.list_folders(LOCAL_WELCOME_ACCOUNT_ID).unwrap().is_empty());
+        }
+        // Simulate OS keyring reset by removing vault.bin so a brand-new DEK is generated.
+        std::fs::remove_file(&paths.vault_file).unwrap();
+        let recovered = MailService::open_at(paths, false).unwrap();
+        assert!(!recovered.is_locked());
+        assert_eq!(recovered.cache_stats().unwrap().message_count, 1);
+    }
+}

@@ -1,0 +1,249 @@
+name: Release Packages
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  arch-linux:
+    name: Arch Linux (x86_64 .pkg.tar.zst)
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install Arch Linux build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git curl lld pkgconf \
+            qt6-base qt6-declarative qt6-svg qt6-webengine \
+            kirigami kcoreaddons ki18n kiconthemes knotifications kstatusnotifieritem \
+            qqc2-desktop-style breeze-icons
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build & Package Arch Linux (.pkg.tar.zst)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          VERSION="${TAG#v}"
+          cargo build --release --locked --bin tenebraemail
+          useradd -m builder
+          mkdir -p /tmp/arch-pkg dist
+          cp packaging/arch/PKGBUILD /tmp/arch-pkg/PKGBUILD
+          sed -i "s/^pkgver=.*/pkgver=${VERSION}/" /tmp/arch-pkg/PKGBUILD
+          chmod -R a+rX "$PWD"
+          chown -R builder:builder /tmp/arch-pkg
+          su - builder -c "cd /tmp/arch-pkg && TENEBRAE_PREBUILT=1 TENEBRAE_SRC_ROOT='$PWD' CARGO_TARGET_DIR='$PWD/target' makepkg -f --nodeps --skipinteg"
+          cp /tmp/arch-pkg/tenebraemail-*.pkg.tar.zst dist/
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-linux-pkg
+          path: dist/*.pkg.tar.zst
+
+  debian-latest:
+    name: Debian Latest (Trixie amd64 .deb)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie
+    steps:
+      - name: Install Debian Trixie build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git g++ lld pkg-config dpkg-dev \
+            libdbus-1-dev \
+            qmake6 qt6-base-dev qt6-base-dev-tools qt6-declarative-dev qt6-declarative-dev-tools \
+            qt6-svg-dev qt6-webengine-dev \
+            libkirigami-dev libkf6coreaddons-dev libkf6i18n-dev libkf6iconthemes-dev \
+            libkf6notifications-dev libkf6statusnotifieritem-dev \
+            qml6-module-org-kde-desktop breeze-icon-theme
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build & Package Debian (.deb)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          VERSION="${TAG#v}"
+          cargo build --release --locked --bin tenebraemail
+          bash packaging/deb/build-deb.sh "$VERSION" "debian-trixie" "target/release/tenebraemail" "dist"
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debian-latest-deb
+          path: dist/*.deb
+
+  ubuntu-latest:
+    name: Ubuntu Latest (amd64 .deb)
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:latest
+    steps:
+      - name: Install Ubuntu Latest build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git g++ lld pkg-config dpkg-dev \
+            libdbus-1-dev \
+            qmake6 qt6-base-dev qt6-base-dev-tools qt6-declarative-dev qt6-declarative-dev-tools \
+            qt6-svg-dev qt6-webengine-dev \
+            libkirigami-dev libkf6coreaddons-dev libkf6i18n-dev libkf6iconthemes-dev \
+            libkf6notifications-dev libkf6statusnotifieritem-dev \
+            qml6-module-org-kde-desktop breeze-icon-theme
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build & Package Ubuntu (.deb)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          VERSION="${TAG#v}"
+          . /etc/os-release
+          UBU_TAG="ubuntu-${VERSION_ID:-latest}"
+          cargo build --release --locked --bin tenebraemail
+          bash packaging/deb/build-deb.sh "$VERSION" "$UBU_TAG" "target/release/tenebraemail" "dist"
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-latest-deb
+          path: dist/*.deb
+
+  fedora-latest:
+    name: Fedora Latest (x86_64 .rpm)
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+    steps:
+      - name: Install Fedora build dependencies
+        run: |
+          dnf install -y \
+            gcc-c++ lld git curl pkgconf-pkg-config rpm-build dbus-devel \
+            qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg-devel qt6-qtwebengine-devel \
+            kf6-kirigami-devel kf6-kcoreaddons-devel kf6-ki18n-devel kf6-kiconthemes-devel \
+            kf6-knotifications-devel kf6-kstatusnotifieritem-devel kf6-qqc2-desktop-style \
+            breeze-icon-theme
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build & Package Fedora (.rpm)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          VERSION="${TAG#v}"
+          cargo build --release --locked --bin tenebraemail
+          mkdir -p "$HOME/rpmbuild"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} dist
+          rpmbuild -bb packaging/fedora/tenebraemail.spec \
+            --define "_version ${VERSION}" \
+            --define "_binary_path ${PWD}/target/release/tenebraemail" \
+            --define "_src_root ${PWD}"
+          cp "$HOME/rpmbuild/RPMS/"*/*.rpm dist/
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fedora-latest-rpm
+          path: dist/*.rpm
+
+  windows-11:
+    name: Windows 11 (x64 .zip)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt 6 (MSVC 2022 x64)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          arch: "win64_msvc2022_64"
+          modules: "qtshadertools qtwebchannel qtpositioning qtwebengine"
+          install-deps: "nosudo"
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build TenebraeMail (Windows 11 x64)
+        shell: pwsh
+        run: |
+          $qtBin = Join-Path $env:Qt6_DIR "bin"
+          $env:PATH = "$qtBin;$env:PATH"
+          cargo build --release --locked --bin tenebraemail
+      - name: Package Windows 11 portable archive (.zip)
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
+          $version = $tag.TrimStart("v")
+          $stage = "dist\tenebraemail-$version-windows11-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\release\tenebraemail.exe" "$stage\tenebraemail.exe"
+          Copy-Item "LICENSE" "$stage\LICENSE.txt"
+          Copy-Item "README.md" "$stage\README.md"
+          Copy-Item "crates\tenebraemail-ui\icons\tenebraemail.svg" "$stage\tenebraemail.svg"
+
+          $qtBin = Join-Path $env:Qt6_DIR "bin"
+          $windeployqt = Join-Path $qtBin "windeployqt.exe"
+          & $windeployqt --release --no-translations --qmldir "crates\tenebraemail-ui\qml" "$stage\tenebraemail.exe"
+
+          New-Item -ItemType Directory -Force -Path "dist\release" | Out-Null
+          $zipPath = "dist\release\tenebraemail-$version-windows11-x64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          Get-ChildItem "dist\release"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-11-zip
+          path: dist/release/*.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [arch-linux, debian-latest, ubuntu-latest, fedora-latest, windows-11]
+    if: always() && (needs.arch-linux.result == 'success' || needs.debian-latest.result == 'success' || needs.ubuntu-latest.result == 'success' || needs.fedora-latest.result == 'success' || needs.windows-11.result == 'success')
+    steps:
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: TenebraeMail ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: release-assets/*
