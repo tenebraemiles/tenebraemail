@@ -210,9 +210,9 @@ pub async fn fetch_folder_messages(
         }
         let subject = item["subject"]
             .as_str()
+            .map(crate::mime::normalize_subject)
             .filter(|s| !s.is_empty())
-            .unwrap_or("(No Subject)")
-            .to_string();
+            .unwrap_or_else(|| "(No Subject)".to_string());
         let from = parse_jmap_addrs(&item["from"]);
         let to = parse_jmap_addrs(&item["to"]);
         let cc = parse_jmap_addrs(&item["cc"]);

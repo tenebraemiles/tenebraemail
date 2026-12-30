@@ -32,7 +32,7 @@ pub fn parse_raw_email(
     let msg_id = format!("{account_id}:{folder_id}:{remote_uid}");
     let subject = msg
         .subject()
-        .map(|s| s.trim().to_string())
+        .map(normalize_subject)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "(No Subject)".to_string());
 
@@ -175,6 +175,31 @@ fn parse_security_headers(msg: &mail_parser::Message<'_>, tls_encrypted: bool) -
     meta
 }
 
+/// Normalizes an email subject by stripping control / invisible zero-width characters
+/// and collapsing whitespace into single spaces.
+pub fn normalize_subject(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{00AD}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{FEFF}'
+                )
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn extract_auth_result(header_lower: &str, token: &str) -> Option<String> {
     let idx = header_lower.find(token)?;
     let rest = &header_lower[idx + token.len()..];
@@ -227,5 +252,18 @@ mod tests {
         assert_eq!(parsed.envelope.security.dmarc.as_deref(), Some("pass"));
         assert!(parsed.body.text_body.unwrap().contains("Plain text summary"));
         assert!(parsed.body.raw_html_body.unwrap().contains("<b>HTML</b>"));
+
+        // Blank or invisible-only subject normalizes to "(No Subject)".
+        let no_subj_raw = "From: Alice <alice@example.com>\r\nSubject: \u{200B}  \t \r\n\r\nHello\r\n";
+        let no_subj = parse_raw_email(
+            "acct1",
+            "acct1:INBOX",
+            "102",
+            no_subj_raw.as_bytes(),
+            MessageFlags::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(no_subj.envelope.subject, "(No Subject)");
     }
 }

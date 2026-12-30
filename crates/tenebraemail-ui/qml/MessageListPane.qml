@@ -42,18 +42,12 @@ Rectangle {
         font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
     }
 
-    // Card mode uniform row sizing (Classic 3-Column)
-    property int snippetMaxLines: (density === "compact") ? 1 : 2
-    property int vPad: density === "compact" ? 4 : (density === "relaxed" ? 12 : 8)
-    property int rowSpacing: density === "compact" ? 1 : (density === "relaxed" ? 4 : 2)
+    // Card mode uniform row sizing (Classic 3-Column: Sender + Subject only)
+    property int vPad: density === "compact" ? 5 : (density === "relaxed" ? 12 : 8)
+    property int rowSpacing: density === "compact" ? 2 : (density === "relaxed" ? 5 : 3)
     property int senderRowHeight: Math.max(Math.ceil(normalFontMetrics.height), 18)
     property int subjectRowHeight: Math.max(Math.ceil(normalFontMetrics.height), 22)
-    property int snippetRowHeight: showSnippets ? (Math.ceil(smallFontMetrics.height) * snippetMaxLines + 2) : 0
-    property int cardRowHeight: (vPad * 2)
-        + senderRowHeight
-        + rowSpacing
-        + subjectRowHeight
-        + (showSnippets ? (rowSpacing + snippetRowHeight) : 0)
+    property int cardRowHeight: (vPad * 2) + senderRowHeight + rowSpacing + subjectRowHeight
 
     // Traditional single-line table row sizing (Horizontal Split & Compact)
     property int tableRowHeight: density === "compact"
@@ -61,6 +55,9 @@ Rectangle {
         : (density === "relaxed"
            ? Math.max(Math.ceil(normalFontMetrics.height) + 20, 38)
            : Math.max(Math.ceil(normalFontMetrics.height) + 14, 32))
+
+    property int currentRowHeight: isTableMode ? tableRowHeight : cardRowHeight
+    onCurrentRowHeightChanged: Qt.callLater(function() { listView.forceLayout() })
 
     // Shared column widths for Table Mode header + rows (resizable via header dividers)
     property int colReadWidth: 22
@@ -119,7 +116,20 @@ Rectangle {
 
     function singleLineText(str) {
         if (!str) return ""
-        return String(str).replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim()
+        return String(str)
+            .replace(/[\u0000-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u2028\u2029\uFEFF]+/g, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+    }
+
+    function displaySubject(str) {
+        var cleaned = singleLineText(str)
+        return cleaned.length > 0 ? cleaned : "(No Subject)"
+    }
+
+    function isNoSubject(str) {
+        var cleaned = singleLineText(str)
+        return cleaned.length === 0 || cleaned.toLowerCase() === "(no subject)"
     }
 
     function focusSearchField() {
@@ -260,7 +270,7 @@ Rectangle {
             out.sort(function(a, b) {
                 var cmp = 0
                 if (key === "subject") {
-                    cmp = singleLineText(a.subject).toLowerCase().localeCompare(singleLineText(b.subject).toLowerCase())
+                    cmp = displaySubject(a.subject).toLowerCase().localeCompare(displaySubject(b.subject).toLowerCase())
                 } else if (key === "correspondents") {
                     cmp = singleLineText(correspondentName(a)).toLowerCase().localeCompare(singleLineText(correspondentName(b)).toLowerCase())
                 } else if (key === "size") {
@@ -708,11 +718,21 @@ Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
+            spacing: 0
+            boundsBehavior: Flickable.StopAtBounds
             model: pane.filteredMessages
             Controls.ScrollBar.vertical: Controls.ScrollBar {
                 id: listScrollBar
                 policy: Controls.ScrollBar.AsNeeded
             }
+
+            function clampScroll() {
+                var maxY = Math.max(0, contentHeight - height)
+                if (contentY > maxY) contentY = maxY
+                if (contentY < 0) contentY = 0
+            }
+            onCountChanged: Qt.callLater(clampScroll)
+            onContentHeightChanged: Qt.callLater(clampScroll)
 
             Kirigami.PlaceholderMessage {
                 anchors.centerIn: parent
@@ -730,12 +750,13 @@ Rectangle {
                 required property var modelData
                 required property int index
                 width: Math.max(100, listView.width - pane.scrollBarReserve)
-                height: pane.isTableMode ? pane.tableRowHeight : pane.cardRowHeight
-                implicitHeight: height
-                topPadding: pane.isTableMode ? 0 : pane.vPad
-                bottomPadding: pane.isTableMode ? 0 : pane.vPad
-                leftPadding: pane.isTableMode ? 10 : Kirigami.Units.smallSpacing * 2
-                rightPadding: pane.isTableMode ? 10 : Kirigami.Units.smallSpacing * 2
+                height: pane.currentRowHeight
+                implicitHeight: pane.currentRowHeight
+                padding: 0
+                topPadding: 0
+                bottomPadding: 0
+                leftPadding: 0
+                rightPadding: 0
                 clip: true
                 highlighted: modelData.id === controller.selectedMessageId
                 onClicked: {
@@ -743,7 +764,7 @@ Rectangle {
                     pane.messageActivated()
                 }
 
-                // Subtle alternating row stripe + hairline divider in Table Mode
+                // Subtle alternating row stripe + hairline divider
                 Rectangle {
                     anchors.fill: parent
                     z: -1
@@ -756,22 +777,24 @@ Rectangle {
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
                     height: 1
-                    visible: pane.isTableMode
                     color: pane.borderTint
-                    opacity: 0.16
+                    opacity: pane.isTableMode ? 0.16 : 0.14
                 }
 
                 contentItem: Item {
-                    implicitWidth: rowDelegate.availableWidth
-                    implicitHeight: rowDelegate.availableHeight
+                    width: rowDelegate.width
+                    height: pane.currentRowHeight
+                    implicitWidth: rowDelegate.width
+                    implicitHeight: pane.currentRowHeight
 
                     // =========================================================
                     // MODE A: Traditional Single-Line Table Row
                     // (Horizontal Split & Compact Two-Pane)
                     // =========================================================
                     RowLayout {
-                        width: rowDelegate.availableWidth
-                        height: rowDelegate.availableHeight
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
                         visible: pane.isTableMode
                         spacing: pane.tableSpacing
 
@@ -858,9 +881,11 @@ Rectangle {
                                 opacity: 0.7
                             }
                             Controls.Label {
-                                text: pane.singleLineText(modelData.subject) || "(No Subject)"
+                                text: pane.displaySubject(modelData.subject)
                                 textFormat: Text.PlainText
                                 font.bold: !modelData.flags.seen
+                                font.italic: pane.isNoSubject(modelData.subject)
+                                opacity: pane.isNoSubject(modelData.subject) ? 0.72 : 1.0
                                 elide: Text.ElideRight
                                 maximumLineCount: 1
                                 wrapMode: Text.NoWrap
@@ -932,11 +957,14 @@ Rectangle {
                     }
 
                     // =========================================================
-                    // MODE B: Multi-Line Card Row (Classic 3-Column)
+                    // MODE B: Clean Two-Line Card Row (Classic 3-Column: Sender + Subject only)
                     // =========================================================
                     RowLayout {
-                        width: rowDelegate.availableWidth
-                        height: rowDelegate.availableHeight
+                        anchors.fill: parent
+                        anchors.leftMargin: Kirigami.Units.smallSpacing * 2
+                        anchors.rightMargin: Kirigami.Units.smallSpacing * 2
+                        anchors.topMargin: pane.vPad
+                        anchors.bottomMargin: pane.vPad
                         visible: !pane.isTableMode
                         spacing: Kirigami.Units.smallSpacing * 1.5
 
@@ -1028,9 +1056,11 @@ Rectangle {
                                 Layout.preferredHeight: pane.subjectRowHeight
                                 Layout.maximumHeight: pane.subjectRowHeight
                                 Controls.Label {
-                                    text: pane.singleLineText(modelData.subject)
+                                    text: pane.displaySubject(modelData.subject)
                                     textFormat: Text.PlainText
                                     font.bold: !modelData.flags.seen
+                                    font.italic: pane.isNoSubject(modelData.subject)
+                                    opacity: pane.isNoSubject(modelData.subject) ? 0.72 : 1.0
                                     elide: Text.ElideRight
                                     maximumLineCount: 1
                                     wrapMode: Text.NoWrap
@@ -1045,23 +1075,6 @@ Rectangle {
                                     implicitHeight: 22
                                     onClicked: controller.toggleStarred(modelData.id)
                                 }
-                            }
-
-                            Controls.Label {
-                                visible: pane.showSnippets
-                                text: pane.singleLineText(modelData.snippet)
-                                textFormat: Text.PlainText
-                                font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
-                                opacity: 0.65
-                                elide: Text.ElideRight
-                                maximumLineCount: pane.snippetMaxLines
-                                wrapMode: pane.snippetMaxLines === 1 ? Text.NoWrap : Text.Wrap
-                                verticalAlignment: Text.AlignTop
-                                clip: true
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 0
-                                Layout.preferredHeight: pane.snippetRowHeight
-                                Layout.maximumHeight: pane.snippetRowHeight
                             }
                         }
                     }

@@ -477,14 +477,6 @@ Controls.Dialog {
                             }
                         }
                         Controls.CheckBox {
-                            text: "Show body snippets"
-                            checked: settingsDlg.draftShowSnippets
-                            onToggled: {
-                                settingsDlg.draftShowSnippets = checked
-                                settingsDlg.applyAppearanceNow()
-                            }
-                        }
-                        Controls.CheckBox {
                             text: "Expand sidebar on startup"
                             checked: settingsDlg.draftSidebarVisible
                             onToggled: {

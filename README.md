@@ -48,7 +48,7 @@
   - **Empty Trash Confirmation**: Dedicated Trash folder action bar, sidebar Trash button, and right-click context menu — all guarded by a confirmation dialog before permanently removing messages from the server and local cache
 
 - **Workspace Layouts, Navigation & Themes**
-  - **Three Layouts**: Switch live between **Classic 3-Column** (card list), **Horizontal Split**, and **Compact Two-Pane**. Horizontal Split and Compact modes feature a traditional single-line sortable message table (**Subject**, **Correspondents** with email addresses, **Date**, **Size**) with draggable resizable columns
+  - **Three Layouts**: Switch live between **Classic 3-Column** (clean Sender & Subject list), **Horizontal Split**, and **Compact Two-Pane**. Horizontal Split and Compact modes feature a traditional single-line sortable message table (**Subject**, **Correspondents** with email addresses, **Date**, **Size**) with draggable resizable columns
   - **Clean KDE Menu & About Dialog**: Consolidated hamburger menu in the sidebar header for Layout, Settings, Shortcuts, **About TenebraeMail**, and Quit, plus an **Edit Account** button right beside the account switcher
   - **Reading Pane**: HTML5 rendering (`QtWebEngineQuick`) with Plain Text toggle, **Light / Dark / Theme** background switcher, and remote-image control
   - **Themes**: Follow **System (KDE / OS Native)**, pick from 7 built-in themes (**Breeze Light**, **Breeze Dark**, **Tenebrae Obsidian**, **Nord**, **Catppuccin Mocha**, **Solarized Light**, **High Contrast Dark**), auto-discovered **KDE Plasma `.colors`** schemes, custom `.toml`/`.json`/`.colors` themes, and custom accent color overrides

@@ -215,7 +215,18 @@ Rectangle {
                 spacing: 4
 
                 Kirigami.Heading {
-                    text: viewer.messageDetail ? viewer.messageDetail.envelope.subject : ""
+                    property string cleanedSubject: {
+                        if (!viewer.messageDetail || !viewer.messageDetail.envelope || !viewer.messageDetail.envelope.subject) {
+                            return ""
+                        }
+                        return String(viewer.messageDetail.envelope.subject)
+                            .replace(/[\u0000-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u2028\u2029\uFEFF]+/g, " ")
+                            .replace(/\s+/g, " ")
+                            .trim()
+                    }
+                    text: viewer.messageDetail ? (cleanedSubject.length > 0 ? cleanedSubject : "(No Subject)") : ""
+                    textFormat: Text.PlainText
+                    font.italic: !!viewer.messageDetail && (cleanedSubject.length === 0 || cleanedSubject.toLowerCase() === "(no subject)")
                     level: 2
                     wrapMode: Text.Wrap
                     Layout.fillWidth: true

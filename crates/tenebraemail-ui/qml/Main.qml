@@ -1263,9 +1263,10 @@ Kirigami.ApplicationWindow {
             Rectangle {
                 visible: mailController.pendingActionCount > 0
                 Layout.fillWidth: true
+                Layout.preferredHeight: visible ? (pendingQueueRow.implicitHeight + 12) : 0
                 Layout.leftMargin: Kirigami.Units.smallSpacing * 2
                 Layout.rightMargin: Kirigami.Units.smallSpacing * 2
-                Layout.topMargin: Kirigami.Units.smallSpacing
+                Layout.topMargin: visible ? Kirigami.Units.smallSpacing : 0
                 implicitHeight: pendingQueueRow.implicitHeight + 12
                 radius: 6
                 color: Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.14)
