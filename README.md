@@ -110,12 +110,23 @@ Pre-built packages are published on the [GitHub Releases](https://github.com/ten
     ```
   - **Windows 11**: Install Qt 6 + KDE Frameworks 6 via [KDE Craft](https://community.kde.org/Craft) (or Qt 6 SDK) and add `qmake6.exe` to `PATH` (optionally setting `KF6_PREFIX`).
 
-### Build & Test
+### Build, Test & Local User Install
 
 ```bash
+# Run tests
 cargo test --workspace
+
+# Run directly from source
 cargo run --bin tenebraemail
+
+# Build release binary and install into ~/.local (binary, icons, desktop entry, KDE notifications)
+scripts/install-user.sh
+
+# Uninstall from ~/.local
+scripts/install-user.sh --uninstall
 ```
+
+Additional packaging scripts are available under `scripts/` (`package-deb.sh`, `package-fedora.sh`, `package-appimage.sh`, `package-windows.ps1`, `make-windows-icon.ps1`, and `third_party_notices.py`).
 
 ## License
 

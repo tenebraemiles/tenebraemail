@@ -34,6 +34,8 @@ install -Dm644 "%{_src_root}/data/org.tenebraemail.app.desktop" \
   "%{buildroot}%{_datadir}/applications/org.tenebraemail.app.desktop"
 install -Dm644 "%{_src_root}/data/icons/hicolor/scalable/apps/org.tenebraemail.app.svg" \
   "%{buildroot}%{_datadir}/icons/hicolor/scalable/apps/org.tenebraemail.app.svg"
+install -Dm644 "%{_src_root}/data/tenebraemail.notifyrc" \
+  "%{buildroot}%{_datadir}/knotifications6/tenebraemail.notifyrc"
 install -Dm644 "%{_src_root}/LICENSE" \
   "%{buildroot}%{_licensedir}/%{name}/LICENSE"
 
@@ -42,3 +44,4 @@ install -Dm644 "%{_src_root}/LICENSE" \
 %{_bindir}/tenebraemail
 %{_datadir}/applications/org.tenebraemail.app.desktop
 %{_datadir}/icons/hicolor/scalable/apps/org.tenebraemail.app.svg
+%{_datadir}/knotifications6/tenebraemail.notifyrc

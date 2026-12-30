@@ -16,6 +16,7 @@ fn main() {
     println!("cargo:rerun-if-changed=icons/tenebraemail-tray-unread.svg");
     println!("cargo:rerun-if-env-changed=KF6_PREFIX");
     println!("cargo:rerun-if-env-changed=CMAKE_PREFIX_PATH");
+    println!("cargo:rerun-if-env-changed=TENEBRAE_NO_KDE");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
 
@@ -190,6 +191,10 @@ fn discover_kf6() -> Kf6Discovery {
         libs: Vec::new(),
         defines: Vec::new(),
     };
+
+    if env::var("TENEBRAE_NO_KDE").as_deref() == Ok("1") {
+        return out;
+    }
 
     let mut prefixes: Vec<PathBuf> = Vec::new();
     if let Ok(p) = env::var("KF6_PREFIX") {

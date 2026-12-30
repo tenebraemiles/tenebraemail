@@ -48,6 +48,8 @@ package() {
     "$pkgdir/usr/share/applications/org.tenebraemail.app.desktop"
   install -Dm644 "$src_root/data/icons/hicolor/scalable/apps/org.tenebraemail.app.svg" \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.tenebraemail.app.svg"
+  install -Dm644 "$src_root/data/tenebraemail.notifyrc" \
+    "$pkgdir/usr/share/knotifications6/tenebraemail.notifyrc"
   install -Dm644 "$src_root/LICENSE" \
     "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

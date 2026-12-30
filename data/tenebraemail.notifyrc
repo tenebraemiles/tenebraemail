@@ -1,0 +1,9 @@
+[Global]
+IconName=org.tenebraemail.app
+Name=TenebraeMail
+Comment=Lightweight desktop email client
+
+[Event/newMail]
+Name=New mail received
+Comment=One or more new email messages arrived
+Action=Popup
