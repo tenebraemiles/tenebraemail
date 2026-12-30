@@ -22,6 +22,7 @@ export QMAKE
 
 QT_VERSION="$("$QMAKE" -query QT_VERSION)"
 QT_PREFIX="$("$QMAKE" -query QT_INSTALL_PREFIX)"
+QT_PLUGINS_DIR="$("$QMAKE" -query QT_INSTALL_PLUGINS)"
 QT_QML_DIR="$("$QMAKE" -query QT_INSTALL_QML)"
 QT_LIBEXEC_DIR="$("$QMAKE" -query QT_INSTALL_LIBEXECS)"
 QT_DATA_DIR="$("$QMAKE" -query QT_INSTALL_DATA)"
@@ -97,11 +98,38 @@ if [ -d "/usr/share/icons/breeze" ]; then
     cp -a "/usr/share/icons/breeze" "$APPDIR/usr/share/icons/"
 fi
 
+# AppRun hook for bundled Breeze icons and QtWebEngine helper/resources.
+mkdir -p "$APPDIR/apprun-hooks"
+cat > "$APPDIR/apprun-hooks/tenebraemail-hook.sh" <<'EOF'
+#!/bin/sh
+export XDG_DATA_DIRS="${APPDIR}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+if [ -x "${APPDIR}/usr/libexec/QtWebEngineProcess" ]; then
+    export QTWEBENGINEPROCESS_PATH="${APPDIR}/usr/libexec/QtWebEngineProcess"
+fi
+if [ -d "${APPDIR}/usr/resources" ]; then
+    export QTWEBENGINE_RESOURCES_PATH="${APPDIR}/usr/resources"
+fi
+if [ -d "${APPDIR}/usr/translations/qtwebengine_locales" ]; then
+    export QTWEBENGINE_LOCALES_PATH="${APPDIR}/usr/translations/qtwebengine_locales"
+fi
+EOF
+chmod +x "$APPDIR/apprun-hooks/tenebraemail-hook.sh"
+
 export QML_SOURCES_PATHS="$ROOT/crates/tenebraemail-ui/qml"
-export EXTRA_PLATFORM_PLUGINS="libqwayland.so;libqxcb.so"
+EXTRA_PLATFORMS=""
+for p in libqwayland.so libqwayland-generic.so libqwayland-egl.so; do
+    if [ -f "$QT_PLUGINS_DIR/platforms/$p" ]; then
+        EXTRA_PLATFORMS="${EXTRA_PLATFORMS:+$EXTRA_PLATFORMS;}$p"
+    fi
+done
+if [ -n "$EXTRA_PLATFORMS" ]; then
+    export EXTRA_PLATFORM_PLUGINS="$EXTRA_PLATFORMS"
+fi
 export EXTRA_QT_MODULES="svg"
 export LINUXDEPLOY_OUTPUT_VERSION="$VERSION"
 export ARCH="x86_64"
+
+echo "Detected EXTRA_PLATFORM_PLUGINS=${EXTRA_PLATFORM_PLUGINS:-<default>}"
 
 OUT="${OUT_DIR:-$ROOT/target/dist}"
 mkdir -p "$OUT"

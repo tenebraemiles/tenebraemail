@@ -61,7 +61,7 @@ Controls.Dialog {
                         Controls.Label {
                             id: verLabel
                             anchors.centerIn: parent
-                            text: "v" + (controller.appVersion || "0.3.0")
+                            text: "v" + (controller.appVersion || "0.3.1")
                             color: Kirigami.Theme.highlightedTextColor
                             font.bold: true
                             font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
@@ -115,7 +115,7 @@ Controls.Dialog {
 
                         Controls.Label {
                             Kirigami.FormData.label: "Version:"
-                            text: controller.appVersion || "0.3.0"
+                            text: controller.appVersion || "0.3.1"
                             font.bold: true
                         }
                         Controls.Label {
