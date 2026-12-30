@@ -1299,13 +1299,26 @@ Kirigami.ApplicationWindow {
                             elide: Text.ElideRight
                         }
 
-                        Controls.Label {
+                        Item {
                             Layout.fillWidth: true
                             visible: mailController.pendingActionSummary.length > 0
-                            text: mailController.pendingActionSummary
-                            font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
-                            opacity: 0.8
-                            elide: Text.ElideRight
+                            FontMetrics { id: pendingSumFm; font: pendingSumLabel.font }
+                            implicitHeight: Math.max(16, Math.ceil(pendingSumFm.height) + 2)
+                            clip: true
+                            Controls.Label {
+                                id: pendingSumLabel
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.baseline: parent.verticalCenter
+                                anchors.baselineOffset: Math.round((pendingSumFm.ascent - pendingSumFm.descent) / 2)
+                                text: mailController.pendingActionSummary
+                                textFormat: Text.PlainText
+                                font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
+                                opacity: 0.8
+                                elide: Text.ElideRight
+                                maximumLineCount: 1
+                                wrapMode: Text.NoWrap
+                            }
                         }
                     }
                 }

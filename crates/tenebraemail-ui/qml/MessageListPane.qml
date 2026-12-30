@@ -42,6 +42,36 @@ Rectangle {
         font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
     }
 
+    // Emoji-safe single-line label: anchors the text baseline (not the outer bitmap emoji ascent box)
+    // so bitmap color emoji fonts (e.g. Noto-3D-192 / NotoColorEmoji) stay vertically centered and visible.
+    component EmojiSafeLine: Item {
+        id: esl
+        property string text: ""
+        property bool bold: false
+        property bool italic: false
+        property real textOpacity: 1.0
+        property int horizontalAlignment: Text.AlignLeft
+        readonly property bool truncated: eslLabel.truncated
+        clip: true
+
+        Controls.Label {
+            id: eslLabel
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.baseline: parent.verticalCenter
+            anchors.baselineOffset: Math.round((normalFontMetrics.ascent - normalFontMetrics.descent) / 2)
+            text: esl.text
+            textFormat: Text.PlainText
+            font.bold: esl.bold
+            font.italic: esl.italic
+            opacity: esl.textOpacity
+            horizontalAlignment: esl.horizontalAlignment
+            elide: Text.ElideRight
+            maximumLineCount: 1
+            wrapMode: Text.NoWrap
+        }
+    }
+
     // Card mode uniform row sizing (Classic 3-Column: Sender + Subject only)
     property int vPad: density === "compact" ? 5 : (density === "relaxed" ? 12 : 8)
     property int rowSpacing: density === "compact" ? 2 : (density === "relaxed" ? 5 : 3)
@@ -880,16 +910,11 @@ Rectangle {
                                 Layout.preferredHeight: 13
                                 opacity: 0.7
                             }
-                            Controls.Label {
+                            EmojiSafeLine {
                                 text: pane.displaySubject(modelData.subject)
-                                textFormat: Text.PlainText
-                                font.bold: !modelData.flags.seen
-                                font.italic: pane.isNoSubject(modelData.subject)
-                                opacity: pane.isNoSubject(modelData.subject) ? 0.72 : 1.0
-                                elide: Text.ElideRight
-                                maximumLineCount: 1
-                                wrapMode: Text.NoWrap
-                                verticalAlignment: Text.AlignVCenter
+                                bold: !modelData.flags.seen
+                                italic: pane.isNoSubject(modelData.subject)
+                                textOpacity: pane.isNoSubject(modelData.subject) ? 0.72 : 1.0
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
                             }
@@ -898,18 +923,13 @@ Rectangle {
                         Item { Layout.preferredWidth: pane.colDividerWidth }
 
                         // Correspondents (Name <email@domain.com>)
-                        Controls.Label {
+                        EmojiSafeLine {
                             id: correspLabel
                             Layout.preferredWidth: pane.effectiveCorrespWidth
                             Layout.fillHeight: true
                             text: pane.singleLineText(pane.correspondentName(modelData))
-                            textFormat: Text.PlainText
-                            font.bold: !modelData.flags.seen
-                            elide: Text.ElideRight
-                            maximumLineCount: 1
-                            wrapMode: Text.NoWrap
-                            opacity: !modelData.flags.seen ? 0.98 : 0.82
-                            verticalAlignment: Text.AlignVCenter
+                            bold: !modelData.flags.seen
+                            textOpacity: !modelData.flags.seen ? 0.98 : 0.82
                             Controls.ToolTip.visible: correspLabel.truncated && correspHover.hovered
                             Controls.ToolTip.text: correspLabel.text
                             Controls.ToolTip.delay: 400
@@ -1017,14 +1037,9 @@ Rectangle {
                                 Layout.minimumWidth: 0
                                 Layout.preferredHeight: pane.senderRowHeight
                                 Layout.maximumHeight: pane.senderRowHeight
-                                Controls.Label {
+                                EmojiSafeLine {
                                     text: pane.singleLineText(pane.senderName(modelData))
-                                    textFormat: Text.PlainText
-                                    font.bold: !modelData.flags.seen
-                                    elide: Text.ElideRight
-                                    maximumLineCount: 1
-                                    wrapMode: Text.NoWrap
-                                    verticalAlignment: Text.AlignVCenter
+                                    bold: !modelData.flags.seen
                                     Layout.fillWidth: true
                                     Layout.minimumWidth: 0
                                     Layout.fillHeight: true
@@ -1055,16 +1070,11 @@ Rectangle {
                                 Layout.minimumWidth: 0
                                 Layout.preferredHeight: pane.subjectRowHeight
                                 Layout.maximumHeight: pane.subjectRowHeight
-                                Controls.Label {
+                                EmojiSafeLine {
                                     text: pane.displaySubject(modelData.subject)
-                                    textFormat: Text.PlainText
-                                    font.bold: !modelData.flags.seen
-                                    font.italic: pane.isNoSubject(modelData.subject)
-                                    opacity: pane.isNoSubject(modelData.subject) ? 0.72 : 1.0
-                                    elide: Text.ElideRight
-                                    maximumLineCount: 1
-                                    wrapMode: Text.NoWrap
-                                    verticalAlignment: Text.AlignVCenter
+                                    bold: !modelData.flags.seen
+                                    italic: pane.isNoSubject(modelData.subject)
+                                    textOpacity: pane.isNoSubject(modelData.subject) ? 0.72 : 1.0
                                     Layout.fillWidth: true
                                     Layout.minimumWidth: 0
                                     Layout.fillHeight: true

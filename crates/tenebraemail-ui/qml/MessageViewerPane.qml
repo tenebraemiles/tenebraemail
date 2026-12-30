@@ -214,7 +214,10 @@ Rectangle {
                 anchors.margins: Kirigami.Units.largeSpacing
                 spacing: 4
 
-                Kirigami.Heading {
+                // Emoji-safe wrapped subject heading (prevents giant phantom ascent from bitmap emoji fonts)
+                Item {
+                    id: subjectHeadingBox
+                    Layout.fillWidth: true
                     property string cleanedSubject: {
                         if (!viewer.messageDetail || !viewer.messageDetail.envelope || !viewer.messageDetail.envelope.subject) {
                             return ""
@@ -224,21 +227,74 @@ Rectangle {
                             .replace(/\s+/g, " ")
                             .trim()
                     }
-                    text: viewer.messageDetail ? (cleanedSubject.length > 0 ? cleanedSubject : "(No Subject)") : ""
-                    textFormat: Text.PlainText
-                    font.italic: !!viewer.messageDetail && (cleanedSubject.length === 0 || cleanedSubject.toLowerCase() === "(no subject)")
-                    level: 2
-                    wrapMode: Text.Wrap
-                    Layout.fillWidth: true
+                    property string displayText: viewer.messageDetail
+                        ? (cleanedSubject.length > 0 ? cleanedSubject : "(No Subject)")
+                        : ""
+                    property bool noSubject: !!viewer.messageDetail
+                        && (cleanedSubject.length === 0 || cleanedSubject.toLowerCase() === "(no subject)")
+                    property int laidLines: 1
+
+                    FontMetrics {
+                        id: headingFm
+                        font: subjectHeadingText.font
+                    }
+                    property int lineStep: Math.max(22, Math.ceil(headingFm.height * 1.2))
+                    implicitHeight: viewer.messageDetail ? (lineStep * Math.max(1, laidLines) + 4) : 0
+                    clip: true
+
+                    // Self-calibrating probe measuring phantom bitmap emoji ascent on this system (0 for vector emoji).
+                    Controls.Label {
+                        id: headingEmojiProbe
+                        visible: false
+                        font: subjectHeadingText.font
+                        text: "A\uD83D\uDDA4"
+                        textFormat: Text.PlainText
+                    }
+                    property real phantomTop: Math.max(0, headingEmojiProbe.baselineOffset - headingFm.ascent)
+
+                    Kirigami.Heading {
+                        id: subjectHeadingText
+                        width: parent.width
+                        text: subjectHeadingBox.displayText
+                        textFormat: Text.PlainText
+                        font.italic: subjectHeadingBox.noSubject
+                        opacity: subjectHeadingBox.noSubject ? 0.72 : 1.0
+                        level: 2
+                        wrapMode: Text.Wrap
+                        onLineLaidOut: function(line) {
+                            var targetTop = line.number * subjectHeadingBox.lineStep + 2
+                            if (line.height > subjectHeadingBox.lineStep * 1.5 && subjectHeadingBox.phantomTop > 0) {
+                                line.y = targetTop - subjectHeadingBox.phantomTop
+                            } else {
+                                line.y = targetTop
+                            }
+                            if (line.isLast) {
+                                subjectHeadingBox.laidLines = line.number + 1
+                            }
+                        }
+                    }
                 }
 
                 RowLayout {
                     Layout.fillWidth: true
-                    Controls.Label {
-                        text: "From: " + (viewer.messageDetail ? viewer.formatAddressList(viewer.messageDetail.envelope.from) : "")
-                        font.bold: true
-                        elide: Text.ElideRight
+                    Item {
                         Layout.fillWidth: true
+                        FontMetrics { id: fromLineFm; font: fromLineLabel.font }
+                        implicitHeight: Math.max(18, Math.ceil(fromLineFm.height) + 2)
+                        clip: true
+                        Controls.Label {
+                            id: fromLineLabel
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.baseline: parent.verticalCenter
+                            anchors.baselineOffset: Math.round((fromLineFm.ascent - fromLineFm.descent) / 2)
+                            text: "From: " + (viewer.messageDetail ? viewer.formatAddressList(viewer.messageDetail.envelope.from) : "")
+                            textFormat: Text.PlainText
+                            font.bold: true
+                            elide: Text.ElideRight
+                            maximumLineCount: 1
+                            wrapMode: Text.NoWrap
+                        }
                     }
                     Controls.Label {
                         text: viewer.messageDetail ? new Date(viewer.messageDetail.envelope.date).toLocaleString() : ""
