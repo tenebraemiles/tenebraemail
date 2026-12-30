@@ -128,11 +128,11 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
           fi
-          VERSION="${TAG#v}"
-          . /etc/os-release
-          UBU_TAG="ubuntu-${VERSION_ID:-latest}"
+          APP_VERSION="${TAG#v}"
+          UBU_VER="$(. /etc/os-release && echo "${VERSION_ID:-latest}")"
+          UBU_TAG="ubuntu-${UBU_VER}"
           cargo build --release --locked --bin tenebraemail
-          bash packaging/deb/build-deb.sh "$VERSION" "$UBU_TAG" "target/release/tenebraemail" "dist"
+          bash packaging/deb/build-deb.sh "$APP_VERSION" "$UBU_TAG" "target/release/tenebraemail" "dist"
           ls -lh dist/
       - uses: actions/upload-artifact@v7
         with:
@@ -185,6 +185,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install Qt 6 (MSVC 2022 x64)
+        id: install-qt
         uses: jurplel/install-qt-action@v4
         with:
           version: "6.8.3"
@@ -196,8 +197,12 @@ jobs:
       - name: Build TenebraeMail (Windows 11 x64)
         shell: pwsh
         run: |
-          $qtBin = Join-Path $env:Qt6_DIR "bin"
+          $qtRoot = "${{ steps.install-qt.outputs.qt-root-dir }}"
+          if (-not $qtRoot) { $qtRoot = $env:QT_ROOT_DIR }
+          $qtBin = Join-Path $qtRoot "bin"
           $env:PATH = "$qtBin;$env:PATH"
+          $env:QMAKE = Join-Path $qtBin "qmake.exe"
+          & $env:QMAKE -v
           cargo build --release --locked --bin tenebraemail
       - name: Package Windows 11 portable archive (.zip)
         shell: pwsh
@@ -211,7 +216,9 @@ jobs:
           Copy-Item "README.md" "$stage\README.md"
           Copy-Item "crates\tenebraemail-ui\icons\tenebraemail.svg" "$stage\tenebraemail.svg"
 
-          $qtBin = Join-Path $env:Qt6_DIR "bin"
+          $qtRoot = "${{ steps.install-qt.outputs.qt-root-dir }}"
+          if (-not $qtRoot) { $qtRoot = $env:QT_ROOT_DIR }
+          $qtBin = Join-Path $qtRoot "bin"
           $windeployqt = Join-Path $qtBin "windeployqt.exe"
           & $windeployqt --release --no-translations --qmldir "crates\tenebraemail-ui\qml" "$stage\tenebraemail.exe"
 

@@ -26,6 +26,7 @@ makedepends=(
   'lld'
   'pkgconf'
 )
+options=('!debug')
 
 build() {
   local src_root="${TENEBRAE_SRC_ROOT:-$startdir/../..}"
