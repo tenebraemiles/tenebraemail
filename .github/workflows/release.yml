@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.3)"
+        description: "Release tag (e.g. v0.3.0)"
         required: true
-        default: "v0.2.3"
+        default: "v0.3.0"
 
 permissions:
   contents: write
@@ -179,8 +179,47 @@ jobs:
           name: fedora-latest-rpm
           path: dist/*.rpm
 
+  linux-appimage:
+    name: Linux AppImage (x86_64 .AppImage)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie
+    steps:
+      - name: Install AppImage & Qt 6 / KF6 build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git g++ lld pkg-config file patchelf desktop-file-utils \
+            libdbus-1-dev \
+            qmake6 qt6-base-dev qt6-base-dev-tools qt6-declarative-dev qt6-declarative-dev-tools \
+            qt6-svg-dev qt6-webengine-dev qt6-wayland \
+            libkirigami-dev libkf6coreaddons-dev libkf6i18n-dev libkf6iconthemes-dev \
+            libkf6notifications-dev libkf6statusnotifieritem-dev \
+            qml6-module-org-kde-kirigami qml6-module-org-kde-desktop breeze-icon-theme
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build & Package Linux AppImage (.AppImage)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          VERSION="${TAG#v}"
+          mkdir -p dist
+          APPIMAGE_VERSION="${VERSION}" OUT_DIR="${PWD}/dist" bash scripts/package-appimage.sh
+          ls -lh dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-appimage
+          path: dist/*.AppImage
+
   windows-11:
-    name: Windows 11 (x64 .zip)
+    name: Windows 11 Installer (x64 setup.exe)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -204,39 +243,74 @@ jobs:
           $env:QMAKE = Join-Path $qtBin "qmake.exe"
           & $env:QMAKE -v
           cargo build --release --locked --bin tenebraemail
-      - name: Package Windows 11 portable archive (.zip)
+      - name: Package Windows 11 Installer (Inno Setup .exe)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
           $version = $tag.TrimStart("v")
-          $stage = "dist\tenebraemail-$version-windows11-x64"
+          $stage = Join-Path $PWD "dist\tenebraemail-$version-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target\release\tenebraemail.exe" "$stage\tenebraemail.exe"
-          Copy-Item "LICENSE" "$stage\LICENSE.txt"
-          Copy-Item "THIRD-PARTY-NOTICES.md" "$stage\THIRD-PARTY-NOTICES.md"
-          Copy-Item "README.md" "$stage\README.md"
+          Copy-Item "data\tenebraemail.ico" "$stage\tenebraemail.ico"
           Copy-Item "crates\tenebraemail-ui\icons\tenebraemail.svg" "$stage\tenebraemail.svg"
+          Copy-Item "LICENSE" "$stage\LICENSE.txt"
+          Copy-Item "README.md" "$stage\README.md"
+          $licensesDir = Join-Path $stage "licenses"
+          New-Item -ItemType Directory -Force -Path $licensesDir | Out-Null
+          Copy-Item "THIRD-PARTY-NOTICES.md" "$licensesDir\THIRD-PARTY-NOTICES.md"
 
           $qtRoot = "${{ steps.install-qt.outputs.qt-root-dir }}"
           if (-not $qtRoot) { $qtRoot = $env:QT_ROOT_DIR }
           $qtBin = Join-Path $qtRoot "bin"
           $windeployqt = Join-Path $qtBin "windeployqt.exe"
-          & $windeployqt --release --no-translations --qmldir "crates\tenebraemail-ui\qml" "$stage\tenebraemail.exe"
+          & $windeployqt --release --no-translations --no-opengl-sw --no-system-d3d-compiler --no-system-dxc-compiler --no-compiler-runtime --qmldir "crates\tenebraemail-ui\qml" "$stage\tenebraemail.exe"
+          if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
 
-          New-Item -ItemType Directory -Force -Path "dist\release" | Out-Null
-          $zipPath = "dist\release\tenebraemail-$version-windows11-x64.zip"
-          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
-          Get-ChildItem "dist\release"
+          # Bundle MSVC C++ runtime DLLs so users do not need a separate VC++ Redistributable.
+          $crtDir = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($crtDir) {
+            Copy-Item (Join-Path $crtDir.FullName "*.dll") $stage
+            Write-Host "Bundled MSVC runtime DLLs from $($crtDir.FullName)"
+          }
+
+          $qtVer = (& (Join-Path $qtBin "qmake.exe") -query QT_VERSION)
+          @"
+          Qt $qtVer (https://www.qt.io) is used under the GNU Lesser General Public License version 3 (LGPL-3.0).
+          Qt source code is available from https://download.qt.io/official_releases/qt/.
+          The Qt libraries in this installation are unmodified and can be replaced with compatible builds.
+          "@ | Set-Content -Encoding utf8 (Join-Path $licensesDir "Qt-and-runtime.txt")
+
+          # Locate Inno Setup (pre-installed on GitHub windows-latest; fallback to Chocolatey if absent).
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 7\ISCC.exe",
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup ISCC.exe not found" }
+
+          $outDir = Join-Path $PWD "dist\release"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          & $iscc /Q "/DAppVersion=$version" "/DDistDir=$stage" "/O$outDir" "packaging\windows\tenebraemail.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          Get-ChildItem $outDir
       - uses: actions/upload-artifact@v7
         with:
-          name: windows-11-zip
-          path: dist/release/*.zip
+          name: windows-11-installer
+          path: dist/release/*-setup.exe
 
   publish-release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: [arch-linux, debian-latest, ubuntu-latest, fedora-latest, windows-11]
-    if: always() && (needs.arch-linux.result == 'success' || needs.debian-latest.result == 'success' || needs.ubuntu-latest.result == 'success' || needs.fedora-latest.result == 'success' || needs.windows-11.result == 'success')
+    needs: [arch-linux, debian-latest, ubuntu-latest, fedora-latest, linux-appimage, windows-11]
+    if: always() && (needs.arch-linux.result == 'success' || needs.debian-latest.result == 'success' || needs.ubuntu-latest.result == 'success' || needs.fedora-latest.result == 'success' || needs.linux-appimage.result == 'success' || needs.windows-11.result == 'success')
     steps:
       - name: Download all built artifacts
         uses: actions/download-artifact@v8

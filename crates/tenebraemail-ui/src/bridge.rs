@@ -198,6 +198,23 @@ pub mod qobject {
         fn delete_message(self: Pin<&mut MailController>, message_id: QString);
 
         #[qinvokable]
+        fn delete_messages_json(self: Pin<&mut MailController>, message_ids_json: QString);
+
+        #[qinvokable]
+        fn set_messages_read_json(
+            self: Pin<&mut MailController>,
+            message_ids_json: QString,
+            seen: bool,
+        );
+
+        #[qinvokable]
+        fn set_messages_starred_json(
+            self: Pin<&mut MailController>,
+            message_ids_json: QString,
+            flagged: bool,
+        );
+
+        #[qinvokable]
         fn empty_trash(self: Pin<&mut MailController>, account_id: QString);
 
         #[qinvokable]
@@ -1352,6 +1369,122 @@ impl qobject::MailController {
             message_id: mid,
             label,
         });
+    }
+
+    /// Enqueues deletions for multiple selected messages in FIFO order.
+    pub fn delete_messages_json(mut self: Pin<&mut Self>, message_ids_json: QString) {
+        let Ok(ids) = serde_json::from_str::<Vec<String>>(&message_ids_json.to_string()) else {
+            return;
+        };
+        let mut seen_ids = HashSet::new();
+        for mid in ids {
+            if mid.is_empty() || !seen_ids.insert(mid.clone()) {
+                continue;
+            }
+            self.as_mut().delete_message(QString::from(mid.as_str()));
+        }
+    }
+
+    /// Enqueues Mark Read / Mark Unread for multiple selected messages in FIFO order.
+    pub fn set_messages_read_json(
+        mut self: Pin<&mut Self>,
+        message_ids_json: QString,
+        seen: bool,
+    ) {
+        let Ok(ids) = serde_json::from_str::<Vec<String>>(&message_ids_json.to_string()) else {
+            return;
+        };
+        let svc = self.rust().service.clone();
+        let mut seen_ids = HashSet::new();
+        for mid in ids {
+            if mid.is_empty() || !seen_ids.insert(mid.clone()) {
+                continue;
+            }
+            let Ok(Some(detail)) = svc.get_message_detail(&mid, false) else {
+                continue;
+            };
+            let mut flags = {
+                let q = self
+                    .rust()
+                    .action_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if q.pending_delete_ids.contains(&mid) {
+                    continue;
+                }
+                q.pending_flag_overrides
+                    .get(&mid)
+                    .copied()
+                    .unwrap_or(detail.envelope.flags)
+            };
+            if flags.seen == seen {
+                continue;
+            }
+            flags.seen = seen;
+            let subj = truncate_label(&detail.envelope.subject, 36);
+            let label = if seen {
+                format!("Marking \"{subj}\" as read")
+            } else {
+                format!("Marking \"{subj}\" as unread")
+            };
+            self.as_mut().enqueue_action(PendingActionKind::SetMessageFlags {
+                message_id: mid,
+                flags,
+                label,
+                notify_on_success: false,
+            });
+        }
+    }
+
+    /// Enqueues Star / Unstar for multiple selected messages in FIFO order.
+    pub fn set_messages_starred_json(
+        mut self: Pin<&mut Self>,
+        message_ids_json: QString,
+        flagged: bool,
+    ) {
+        let Ok(ids) = serde_json::from_str::<Vec<String>>(&message_ids_json.to_string()) else {
+            return;
+        };
+        let svc = self.rust().service.clone();
+        let mut seen_ids = HashSet::new();
+        for mid in ids {
+            if mid.is_empty() || !seen_ids.insert(mid.clone()) {
+                continue;
+            }
+            let Ok(Some(detail)) = svc.get_message_detail(&mid, false) else {
+                continue;
+            };
+            let mut flags = {
+                let q = self
+                    .rust()
+                    .action_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if q.pending_delete_ids.contains(&mid) {
+                    continue;
+                }
+                q.pending_flag_overrides
+                    .get(&mid)
+                    .copied()
+                    .unwrap_or(detail.envelope.flags)
+            };
+            if flags.flagged == flagged {
+                continue;
+            }
+            flags.flagged = flagged;
+            let subj = truncate_label(&detail.envelope.subject, 36);
+            let label = if flagged {
+                format!("Starring \"{subj}\"")
+            } else {
+                format!("Unstarring \"{subj}\"")
+            };
+            self.as_mut().enqueue_action(PendingActionKind::SetMessageFlags {
+                message_id: mid,
+                flags,
+                label,
+                notify_on_success: false,
+            });
+        }
     }
 
     /// Permanently empties the Trash folder for `account_id` via the immediate FIFO action queue.

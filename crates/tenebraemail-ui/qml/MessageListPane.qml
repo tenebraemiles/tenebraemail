@@ -23,6 +23,218 @@ Rectangle {
     property string sortKey: "date"     // date, subject, correspondents, size, attachments, starred, read
     property bool sortAsc: false
 
+    // Multi-message selection state (Ctrl+Click toggle, Shift+Click range, Ctrl+A all, Esc clear)
+    property var selectedIds: []
+    property int selectionAnchorIndex: -1
+    property int selectionCursorIndex: -1
+    readonly property int selectedCount: selectedIds.length > 0 ? selectedIds.length : (controller.selectedMessageId.length > 0 ? 1 : 0)
+    readonly property bool isMultiSelected: selectedIds.length > 1
+
+    Connections {
+        target: controller
+        function onSelectedFolderIdChanged() {
+            pane.selectedIds = []
+            pane.selectionAnchorIndex = -1
+            pane.selectionCursorIndex = -1
+        }
+        function onSelectedAccountIdChanged() {
+            pane.selectedIds = []
+            pane.selectionAnchorIndex = -1
+            pane.selectionCursorIndex = -1
+        }
+    }
+
+    onFilteredMessagesChanged: {
+        if (selectedIds.length === 0) return
+        var valid = {}
+        for (var i = 0; i < filteredMessages.length; i++) {
+            valid[filteredMessages[i].id] = true
+        }
+        var kept = []
+        for (var j = 0; j < selectedIds.length; j++) {
+            if (valid[selectedIds[j]]) kept.push(selectedIds[j])
+        }
+        if (kept.length !== selectedIds.length) {
+            selectedIds = kept
+            if (kept.length === 0) {
+                selectionAnchorIndex = -1
+                selectionCursorIndex = -1
+            }
+        }
+    }
+
+    function isMessageSelected(msgId) {
+        if (selectedIds.length > 0) {
+            return selectedIds.indexOf(msgId) !== -1
+        }
+        return msgId === controller.selectedMessageId
+    }
+
+    function effectiveSelectedIds() {
+        if (selectedIds.length > 0) return selectedIds.slice()
+        if (controller.selectedMessageId && controller.selectedMessageId.length > 0) {
+            return [controller.selectedMessageId]
+        }
+        return []
+    }
+
+    function indexOfMessageId(msgId) {
+        for (var i = 0; i < filteredMessages.length; i++) {
+            if (filteredMessages[i].id === msgId) return i
+        }
+        return -1
+    }
+
+    function clearMultiSelection() {
+        var cur = controller.selectedMessageId
+        if (cur && cur.length > 0 && indexOfMessageId(cur) >= 0) {
+            selectedIds = [cur]
+            var idx = indexOfMessageId(cur)
+            selectionAnchorIndex = idx
+            selectionCursorIndex = idx
+        } else {
+            selectedIds = []
+            selectionAnchorIndex = -1
+            selectionCursorIndex = -1
+        }
+    }
+
+    function selectAllMessages() {
+        var all = []
+        for (var i = 0; i < filteredMessages.length; i++) {
+            all.push(filteredMessages[i].id)
+        }
+        selectedIds = all
+        if (all.length > 0) {
+            if (selectionAnchorIndex < 0) selectionAnchorIndex = 0
+            selectionCursorIndex = all.length - 1
+        }
+    }
+
+    function handleRowClick(idx, msgId, modifiers) {
+        var ctrl = !!(modifiers & Qt.ControlModifier)
+        var shift = !!(modifiers & Qt.ShiftModifier)
+
+        if (shift) {
+            var anchor = (selectionAnchorIndex >= 0 && selectionAnchorIndex < filteredMessages.length)
+                         ? selectionAnchorIndex
+                         : indexOfMessageId(controller.selectedMessageId)
+            if (anchor < 0) anchor = idx
+            var lo = Math.min(anchor, idx)
+            var hi = Math.max(anchor, idx)
+            var next = ctrl ? effectiveSelectedIds() : []
+            var seen = {}
+            for (var k = 0; k < next.length; k++) seen[next[k]] = true
+            for (var i = lo; i <= hi; i++) {
+                var id = filteredMessages[i].id
+                if (!seen[id]) {
+                    next.push(id)
+                    seen[id] = true
+                }
+            }
+            selectedIds = next
+            selectionAnchorIndex = anchor
+            selectionCursorIndex = idx
+            if (next.length === 1) {
+                controller.selectMessage(msgId, false)
+            }
+            return
+        }
+
+        if (ctrl) {
+            var cur = effectiveSelectedIds()
+            var pos = cur.indexOf(msgId)
+            if (pos !== -1) {
+                cur.splice(pos, 1)
+                selectedIds = cur
+                if (cur.length === 1) {
+                    controller.selectMessage(cur[0], false)
+                }
+            } else {
+                cur.push(msgId)
+                selectedIds = cur
+                if (cur.length === 1) {
+                    controller.selectMessage(msgId, false)
+                }
+            }
+            selectionAnchorIndex = idx
+            selectionCursorIndex = idx
+            return
+        }
+
+        // Plain left click: single select & open message
+        selectedIds = [msgId]
+        selectionAnchorIndex = idx
+        selectionCursorIndex = idx
+        controller.selectMessage(msgId, false)
+        pane.messageActivated()
+    }
+
+    function deleteSelectedMessages() {
+        var ids = effectiveSelectedIds()
+        if (ids.length === 0) return
+        if (ids.length === 1) {
+            controller.deleteMessage(ids[0])
+        } else {
+            controller.deleteMessagesJson(JSON.stringify(ids))
+        }
+        selectedIds = []
+        selectionAnchorIndex = -1
+        selectionCursorIndex = -1
+    }
+
+    function setSelectedRead(seen) {
+        var ids = effectiveSelectedIds()
+        if (ids.length === 0) return
+        controller.setMessagesReadJson(JSON.stringify(ids), seen)
+    }
+
+    function toggleReadSelectedMessages() {
+        var ids = effectiveSelectedIds()
+        if (ids.length === 0) return
+        if (ids.length === 1) {
+            controller.toggleRead(ids[0])
+            return
+        }
+        var idSet = {}
+        for (var i = 0; i < ids.length; i++) idSet[ids[i]] = true
+        var anyUnread = false
+        for (var j = 0; j < filteredMessages.length; j++) {
+            var m = filteredMessages[j]
+            if (idSet[m.id] && m.flags && !m.flags.seen) {
+                anyUnread = true
+                break
+            }
+        }
+        controller.setMessagesReadJson(JSON.stringify(ids), anyUnread)
+    }
+
+    function setSelectedStarred(flagged) {
+        var ids = effectiveSelectedIds()
+        if (ids.length === 0) return
+        controller.setMessagesStarredJson(JSON.stringify(ids), flagged)
+    }
+
+    function toggleStarSelectedMessages() {
+        var ids = effectiveSelectedIds()
+        if (ids.length === 0) return
+        if (ids.length === 1) {
+            controller.toggleStarred(ids[0])
+            return
+        }
+        var idSet = {}
+        for (var i = 0; i < ids.length; i++) idSet[ids[i]] = true
+        var anyUnstarred = false
+        for (var j = 0; j < filteredMessages.length; j++) {
+            var m = filteredMessages[j]
+            if (idSet[m.id] && (!m.flags || !m.flags.flagged)) {
+                anyUnstarred = true
+                break
+            }
+        }
+        controller.setMessagesStarredJson(JSON.stringify(ids), anyUnstarred)
+    }
+
     property string density: (appearanceCfg && appearanceCfg.message_density) ? appearanceCfg.message_density : "comfortable"
     property string layoutMode: (appearanceCfg && appearanceCfg.layout_mode) ? appearanceCfg.layout_mode : "classic_three_column"
     property bool isCompactLayout: layoutMode === "compact_two_pane"
@@ -167,20 +379,33 @@ Rectangle {
         searchField.selectAll()
     }
 
-    function selectRelativeMessage(delta) {
+    function selectRelativeMessage(delta, extendSelection) {
         var list = filteredMessages
         if (!list || list.length === 0) return
-        var curIdx = -1
-        for (var i = 0; i < list.length; i++) {
-            if (list[i].id === controller.selectedMessageId) {
-                curIdx = i
-                break
-            }
-        }
+        var curIdx = (selectionCursorIndex >= 0 && selectionCursorIndex < list.length)
+                     ? selectionCursorIndex
+                     : indexOfMessageId(controller.selectedMessageId)
         var nextIdx = curIdx < 0 ? (delta > 0 ? 0 : list.length - 1) : (curIdx + delta)
         nextIdx = Math.max(0, Math.min(list.length - 1, nextIdx))
         listView.positionViewAtIndex(nextIdx, ListView.Contain)
-        controller.selectMessage(list[nextIdx].id, false)
+
+        if (extendSelection) {
+            var anchor = (selectionAnchorIndex >= 0 && selectionAnchorIndex < list.length)
+                         ? selectionAnchorIndex
+                         : (curIdx >= 0 ? curIdx : nextIdx)
+            var lo = Math.min(anchor, nextIdx)
+            var hi = Math.max(anchor, nextIdx)
+            var rangeIds = []
+            for (var i = lo; i <= hi; i++) rangeIds.push(list[i].id)
+            selectedIds = rangeIds
+            selectionAnchorIndex = anchor
+            selectionCursorIndex = nextIdx
+        } else {
+            selectedIds = [list[nextIdx].id]
+            selectionAnchorIndex = nextIdx
+            selectionCursorIndex = nextIdx
+            controller.selectMessage(list[nextIdx].id, false)
+        }
     }
 
     function toggleSort(key) {
@@ -385,6 +610,89 @@ Rectangle {
         }
 
         Kirigami.Separator { Layout.fillWidth: true }
+
+        // Multi-Message Bulk Selection Bar (appears when 2+ messages are selected via Ctrl/Shift/Ctrl+A)
+        Rectangle {
+            visible: pane.isMultiSelected
+            Layout.fillWidth: true
+            Layout.preferredHeight: visible ? (multiSelectRow.implicitHeight + 10) : 0
+            color: Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.16)
+
+            RowLayout {
+                id: multiSelectRow
+                anchors.fill: parent
+                anchors.leftMargin: 10
+                anchors.rightMargin: 10
+                spacing: 4
+
+                Controls.Label {
+                    text: pane.selectedIds.length + " selected"
+                    font.bold: true
+                    font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Controls.ToolButton {
+                    icon.name: "mail-mark-read"
+                    implicitWidth: 28
+                    implicitHeight: 26
+                    Controls.ToolTip.text: "Mark selected as Read"
+                    Controls.ToolTip.visible: hovered
+                    onClicked: pane.setSelectedRead(true)
+                }
+
+                Controls.ToolButton {
+                    icon.name: "mail-mark-unread"
+                    implicitWidth: 28
+                    implicitHeight: 26
+                    Controls.ToolTip.text: "Mark selected as Unread"
+                    Controls.ToolTip.visible: hovered
+                    onClicked: pane.setSelectedRead(false)
+                }
+
+                Controls.ToolButton {
+                    icon.name: "starred-symbolic"
+                    implicitWidth: 28
+                    implicitHeight: 26
+                    Controls.ToolTip.text: "Star selected messages"
+                    Controls.ToolTip.visible: hovered
+                    onClicked: pane.setSelectedStarred(true)
+                }
+
+                Controls.ToolButton {
+                    icon.name: "non-starred-symbolic"
+                    implicitWidth: 28
+                    implicitHeight: 26
+                    Controls.ToolTip.text: "Unstar selected messages"
+                    Controls.ToolTip.visible: hovered
+                    onClicked: pane.setSelectedStarred(false)
+                }
+
+                Controls.ToolButton {
+                    icon.name: "edit-delete"
+                    implicitWidth: 28
+                    implicitHeight: 26
+                    Controls.ToolTip.text: "Delete selected messages"
+                    Controls.ToolTip.visible: hovered
+                    onClicked: pane.deleteSelectedMessages()
+                }
+
+                Controls.ToolButton {
+                    icon.name: "dialog-close"
+                    implicitWidth: 28
+                    implicitHeight: 26
+                    Controls.ToolTip.text: "Clear selection (Esc)"
+                    Controls.ToolTip.visible: hovered
+                    onClicked: pane.clearMultiSelection()
+                }
+            }
+        }
+
+        Kirigami.Separator {
+            visible: pane.isMultiSelected
+            Layout.fillWidth: true
+        }
 
         // Trash Folder Banner with Empty Trash action
         Rectangle {
@@ -788,11 +1096,7 @@ Rectangle {
                 leftPadding: 0
                 rightPadding: 0
                 clip: true
-                highlighted: modelData.id === controller.selectedMessageId
-                onClicked: {
-                    controller.selectMessage(modelData.id, false)
-                    pane.messageActivated()
-                }
+                highlighted: pane.isMessageSelected(modelData.id)
 
                 // Subtle alternating row stripe + hairline divider
                 Rectangle {
@@ -816,6 +1120,25 @@ Rectangle {
                     height: pane.currentRowHeight
                     implicitWidth: rowDelegate.width
                     implicitHeight: pane.currentRowHeight
+
+                    // Modifier-aware row click (Ctrl toggle, Shift range, Right-click context menu)
+                    MouseArea {
+                        anchors.fill: parent
+                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+                        onClicked: function(mouse) {
+                            if (mouse.button === Qt.RightButton) {
+                                if (!pane.isMessageSelected(rowDelegate.modelData.id)) {
+                                    pane.selectedIds = [rowDelegate.modelData.id]
+                                    pane.selectionAnchorIndex = rowDelegate.index
+                                    pane.selectionCursorIndex = rowDelegate.index
+                                    controller.selectMessage(rowDelegate.modelData.id, false)
+                                }
+                                rowContextMenu.popup()
+                            } else {
+                                pane.handleRowClick(rowDelegate.index, rowDelegate.modelData.id, mouse.modifiers)
+                            }
+                        }
+                    }
 
                     // =========================================================
                     // MODE A: Traditional Single-Line Table Row
@@ -1090,6 +1413,85 @@ Rectangle {
                     }
                 }
             }
+        }
+    }
+
+    Controls.Menu {
+        id: rowContextMenu
+
+        Controls.MenuItem {
+            enabled: false
+            visible: pane.isMultiSelected
+            height: visible ? implicitHeight : 0
+            text: pane.selectedIds.length + " messages selected"
+        }
+
+        Controls.MenuSeparator {
+            visible: pane.isMultiSelected
+            height: visible ? implicitHeight : 0
+        }
+
+        Controls.MenuItem {
+            text: pane.isMultiSelected ? "Mark Selected as Read" : "Mark as Read"
+            icon.name: "mail-mark-read"
+            onTriggered: pane.setSelectedRead(true)
+        }
+
+        Controls.MenuItem {
+            text: pane.isMultiSelected ? "Mark Selected as Unread" : "Mark as Unread"
+            icon.name: "mail-mark-unread"
+            onTriggered: pane.setSelectedRead(false)
+        }
+
+        Controls.MenuSeparator {}
+
+        Controls.MenuItem {
+            text: pane.isMultiSelected ? "Star Selected" : "Add Star"
+            icon.name: "starred-symbolic"
+            onTriggered: pane.setSelectedStarred(true)
+        }
+
+        Controls.MenuItem {
+            text: pane.isMultiSelected ? "Unstar Selected" : "Remove Star"
+            icon.name: "non-starred-symbolic"
+            onTriggered: pane.setSelectedStarred(false)
+        }
+
+        Controls.MenuItem {
+            visible: !pane.isMultiSelected && pane.selectedCount === 1
+            height: visible ? implicitHeight : 0
+            text: "Pin / Unpin in Cache"
+            icon.name: "pin"
+            onTriggered: {
+                var ids = pane.effectiveSelectedIds()
+                if (ids.length === 1) controller.togglePinned(ids[0])
+            }
+        }
+
+        Controls.MenuSeparator {}
+
+        Controls.MenuItem {
+            text: "Select All"
+            icon.name: "edit-select-all"
+            onTriggered: pane.selectAllMessages()
+        }
+
+        Controls.MenuItem {
+            visible: pane.isMultiSelected
+            height: visible ? implicitHeight : 0
+            text: "Clear Selection"
+            icon.name: "dialog-cancel"
+            onTriggered: pane.clearMultiSelection()
+        }
+
+        Controls.MenuSeparator {}
+
+        Controls.MenuItem {
+            text: pane.isMultiSelected
+                  ? ("Delete " + pane.selectedIds.length + " Messages")
+                  : "Delete"
+            icon.name: "edit-delete"
+            onTriggered: pane.deleteSelectedMessages()
         }
     }
 }

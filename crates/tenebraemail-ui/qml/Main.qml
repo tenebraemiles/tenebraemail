@@ -618,24 +618,44 @@ Kirigami.ApplicationWindow {
         onActivated: mailController.prepareCompose("forward", mailController.selectedAccountId, mailController.selectedMessageId)
     }
     Shortcut {
-        enabled: root.shortcutsActive() && !root.isTextInputFocused() && (root.shortcutsCfg.delete_message || "").length > 0 && mailController.selectedMessageId.length > 0
+        enabled: root.shortcutsActive() && !root.isTextInputFocused() && (root.shortcutsCfg.delete_message || "").length > 0 && root.activeMessageListPane().selectedCount > 0
         sequence: root.shortcutsCfg.delete_message || ""
-        onActivated: mailController.deleteMessage(mailController.selectedMessageId)
+        onActivated: root.activeMessageListPane().deleteSelectedMessages()
     }
     Shortcut {
-        enabled: root.shortcutsActive() && (root.shortcutsCfg.toggle_read || "").length > 0 && mailController.selectedMessageId.length > 0
+        enabled: root.shortcutsActive() && (root.shortcutsCfg.toggle_read || "").length > 0 && root.activeMessageListPane().selectedCount > 0
         sequence: root.shortcutsCfg.toggle_read || ""
-        onActivated: mailController.toggleRead(mailController.selectedMessageId)
+        onActivated: root.activeMessageListPane().toggleReadSelectedMessages()
     }
     Shortcut {
-        enabled: root.shortcutsActive() && (root.shortcutsCfg.toggle_star || "").length > 0 && mailController.selectedMessageId.length > 0
+        enabled: root.shortcutsActive() && (root.shortcutsCfg.toggle_star || "").length > 0 && root.activeMessageListPane().selectedCount > 0
         sequence: root.shortcutsCfg.toggle_star || ""
-        onActivated: mailController.toggleStarred(mailController.selectedMessageId)
+        onActivated: root.activeMessageListPane().toggleStarSelectedMessages()
     }
     Shortcut {
         enabled: root.shortcutsActive() && (root.shortcutsCfg.toggle_pin || "").length > 0 && mailController.selectedMessageId.length > 0
         sequence: root.shortcutsCfg.toggle_pin || ""
         onActivated: mailController.togglePinned(mailController.selectedMessageId)
+    }
+    Shortcut {
+        enabled: root.shortcutsActive() && !root.isTextInputFocused() && root.messagesList.length > 0
+        sequence: "Ctrl+A"
+        onActivated: root.activeMessageListPane().selectAllMessages()
+    }
+    Shortcut {
+        enabled: root.shortcutsActive() && !root.isTextInputFocused() && root.activeMessageListPane().isMultiSelected
+        sequence: "Escape"
+        onActivated: root.activeMessageListPane().clearMultiSelection()
+    }
+    Shortcut {
+        enabled: root.shortcutsActive() && !root.isTextInputFocused() && root.messagesList.length > 0
+        sequence: "Shift+Down"
+        onActivated: root.activeMessageListPane().selectRelativeMessage(1, true)
+    }
+    Shortcut {
+        enabled: root.shortcutsActive() && !root.isTextInputFocused() && root.messagesList.length > 0
+        sequence: "Shift+Up"
+        onActivated: root.activeMessageListPane().selectRelativeMessage(-1, true)
     }
     Shortcut {
         enabled: root.shortcutsActive() && (root.shortcutsCfg.focus_search || "").length > 0
@@ -650,12 +670,12 @@ Kirigami.ApplicationWindow {
     Shortcut {
         enabled: root.shortcutsActive() && !root.isTextInputFocused() && (root.shortcutsCfg.next_message || "").length > 0
         sequence: root.shortcutsCfg.next_message || ""
-        onActivated: root.activeMessageListPane().selectRelativeMessage(1)
+        onActivated: root.activeMessageListPane().selectRelativeMessage(1, false)
     }
     Shortcut {
         enabled: root.shortcutsActive() && !root.isTextInputFocused() && (root.shortcutsCfg.prev_message || "").length > 0
         sequence: root.shortcutsCfg.prev_message || ""
-        onActivated: root.activeMessageListPane().selectRelativeMessage(-1)
+        onActivated: root.activeMessageListPane().selectRelativeMessage(-1, false)
     }
     Shortcut {
         enabled: root.shortcutsActive() && (root.shortcutsCfg.toggle_sidebar || "").length > 0

@@ -1,5 +1,5 @@
 Name:           tenebraemail
-Version:        %{?_version}%{!?_version:0.2.3}
+Version:        %{?_version}%{!?_version:0.3.0}
 Release:        1%{?dist}
 Summary:        Lightweight desktop email client in Rust with KDE Frameworks 6
 

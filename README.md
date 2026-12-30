@@ -42,7 +42,8 @@
   - **Account Picker on New Message**: When multiple accounts are configured, clicking **New Message** lets you pick which account to compose from
   - **Sender Aliases / Identities**: Automatically discovers aliases on JMAP accounts (such as Fastmail) via `Identity/get`, lets you add/manage custom aliases manually on any account in **Edit Account**, choose any alias in the composer's `From:` selector, and automatically selects the matching alias when replying
 
-- **Immediate Action Queue & Safeguards**
+- **Immediate Action Queue, Multi-Select & Safeguards**
+  - **Multi-Message Selection**: Select multiple emails using **`Ctrl+Click`** (toggle individual messages), **`Shift+Click`** / **`Shift+Up/Down`** (contiguous range), **`Ctrl+A`** (select all), and **`Esc`** (clear selection), with a dedicated bulk-actions bar, right-click context menu, and keyboard shortcuts (`Delete`, `Ctrl+M`, `Ctrl+Shift+S`) across all layouts
   - **Sequential FIFO Action Queue**: Deletions, Read/Unread changes, Star/Unstar toggles, and **Empty Trash** execute immediately against the remote server in order with instant optimistic UI feedback and a live sidebar progress indicator
   - **Exit Warning**: If you try to close or quit TenebraeMail while server actions are still executing, a warning dialog lets you **Wait & Exit When Done**, **Keep Open**, or **Discard Queue & Exit** (cancelling and clearing unfinished actions)
   - **Empty Trash Confirmation**: Dedicated Trash folder action bar, sidebar Trash button, and right-click context menu — all guarded by a confirmation dialog before permanently removing messages from the server and local cache
@@ -85,6 +86,11 @@
 
 Pre-built packages are published on the [GitHub Releases](https://github.com/tenebraemiles/tenebraemail/releases) page for:
 
+- **Linux AppImage (Universal x86_64)** (`tenebraemail-*-x86_64.AppImage`):
+  ```bash
+  chmod +x tenebraemail-*-x86_64.AppImage
+  ./tenebraemail-*-x86_64.AppImage
+  ```
 - **Arch Linux** (`tenebraemail-*-x86_64.pkg.tar.zst`):
   ```bash
   sudo pacman -U tenebraemail-*-x86_64.pkg.tar.zst
@@ -101,8 +107,8 @@ Pre-built packages are published on the [GitHub Releases](https://github.com/ten
   ```bash
   sudo dnf install ./tenebraemail-*.x86_64.rpm
   ```
-- **Windows 11** (`tenebraemail-*-windows11-x64.zip`):
-  Extract the archive and run `tenebraemail.exe`.
+- **Windows 11 Installer** (`tenebraemail-*-windows-x64-setup.exe`):
+  Run the installer and follow the setup wizard (supports both per-user and system-wide installation, Start Menu / Desktop shortcuts, and native notifications).
 
 ---
 
