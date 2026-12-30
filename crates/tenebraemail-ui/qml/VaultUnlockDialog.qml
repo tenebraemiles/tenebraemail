@@ -13,8 +13,8 @@ Controls.Dialog {
     anchors.centerIn: parent
     width: Math.min(440, parent ? parent.width - 40 : 440)
 
-    ColumnLayout {
-        anchors.fill: parent
+    contentItem: ColumnLayout {
+        width: vaultDialog.availableWidth
         spacing: Kirigami.Units.largeSpacing
 
         RowLayout {
@@ -47,9 +47,16 @@ Controls.Dialog {
             visible: false
             text: "Incorrect master password. Please try again."
         }
+    }
+
+    footer: Item {
+        implicitWidth: vaultBtnRow.implicitWidth + Kirigami.Units.largeSpacing * 2
+        implicitHeight: vaultBtnRow.implicitHeight + Kirigami.Units.largeSpacing * 2
 
         RowLayout {
-            Layout.fillWidth: true
+            id: vaultBtnRow
+            anchors.fill: parent
+            anchors.margins: Kirigami.Units.largeSpacing
             Item { Layout.fillWidth: true }
             Controls.Button {
                 id: unlockBtn

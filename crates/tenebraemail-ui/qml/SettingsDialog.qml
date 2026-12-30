@@ -1348,8 +1348,8 @@ Controls.Dialog {
         anchors.centerIn: parent
         width: Math.min(500, settingsDlg.width - 40)
 
-        ColumnLayout {
-            anchors.fill: parent
+        contentItem: ColumnLayout {
+            width: lowDiskWarningDialog.availableWidth
             spacing: Kirigami.Units.largeSpacing
 
             RowLayout {
@@ -1379,9 +1379,17 @@ Controls.Dialog {
                 font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
                 text: "Keeping at least 10% of the filesystem free helps prevent performance degradation and system instability. Are you sure you want to apply this limit?"
             }
+        }
+
+        footer: Item {
+            implicitWidth: lowDiskBtnRow.implicitWidth + Kirigami.Units.largeSpacing * 2
+            implicitHeight: lowDiskBtnRow.implicitHeight + Kirigami.Units.largeSpacing * 2
 
             RowLayout {
-                Layout.fillWidth: true
+                id: lowDiskBtnRow
+                anchors.fill: parent
+                anchors.margins: Kirigami.Units.largeSpacing
+                spacing: Kirigami.Units.smallSpacing
                 Item { Layout.fillWidth: true }
                 Controls.Button {
                     text: "Cancel"

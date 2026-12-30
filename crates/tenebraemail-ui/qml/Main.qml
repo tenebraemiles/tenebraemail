@@ -1572,11 +1572,11 @@ Kirigami.ApplicationWindow {
         title: "Empty Trash?"
         modal: true
         anchors.centerIn: parent
-        width: Math.min(460, parent ? parent.width - 40 : 460)
+        width: Math.min(480, parent ? parent.width - 40 : 480)
         closePolicy: Controls.Popup.CloseOnEscape
 
-        ColumnLayout {
-            anchors.fill: parent
+        contentItem: ColumnLayout {
+            width: emptyTrashConfirmDialog.availableWidth
             spacing: Kirigami.Units.largeSpacing
 
             RowLayout {
@@ -1611,9 +1611,16 @@ Kirigami.ApplicationWindow {
                     }
                 }
             }
+        }
+
+        footer: Item {
+            implicitWidth: emptyTrashBtnRow.implicitWidth + Kirigami.Units.largeSpacing * 2
+            implicitHeight: emptyTrashBtnRow.implicitHeight + Kirigami.Units.largeSpacing * 2
 
             RowLayout {
-                Layout.fillWidth: true
+                id: emptyTrashBtnRow
+                anchors.fill: parent
+                anchors.margins: Kirigami.Units.largeSpacing
                 spacing: Kirigami.Units.smallSpacing
 
                 Item { Layout.fillWidth: true }
@@ -1642,7 +1649,7 @@ Kirigami.ApplicationWindow {
         title: "Pending Mail Actions"
         modal: true
         anchors.centerIn: parent
-        width: Math.min(500, parent ? parent.width - 40 : 500)
+        width: Math.min(520, parent ? parent.width - 40 : 520)
         closePolicy: Controls.Popup.CloseOnEscape
 
         onClosed: {
@@ -1651,8 +1658,8 @@ Kirigami.ApplicationWindow {
             }
         }
 
-        ColumnLayout {
-            anchors.fill: parent
+        contentItem: ColumnLayout {
+            width: pendingActionsExitDialog.availableWidth
             spacing: Kirigami.Units.largeSpacing
 
             RowLayout {
@@ -1706,9 +1713,16 @@ Kirigami.ApplicationWindow {
                     }
                 }
             }
+        }
+
+        footer: Item {
+            implicitWidth: pendingExitBtnRow.implicitWidth + Kirigami.Units.largeSpacing * 2
+            implicitHeight: pendingExitBtnRow.implicitHeight + Kirigami.Units.largeSpacing * 2
 
             RowLayout {
-                Layout.fillWidth: true
+                id: pendingExitBtnRow
+                anchors.fill: parent
+                anchors.margins: Kirigami.Units.largeSpacing
                 spacing: Kirigami.Units.smallSpacing
 
                 Controls.Button {

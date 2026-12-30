@@ -326,8 +326,8 @@ Kirigami.ApplicationWindow {
             linkUrlField.text = ""
             linkLabelField.text = ""
         }
-        ColumnLayout {
-            anchors.fill: parent
+        contentItem: ColumnLayout {
+            width: linkDialog.availableWidth
             spacing: Kirigami.Units.smallSpacing
             Controls.Label { text: "URL (https://… or mailto:…):" }
             Controls.TextField {
@@ -354,8 +354,8 @@ Kirigami.ApplicationWindow {
         standardButtons: Controls.Dialog.Yes | Controls.Dialog.No
         onAccepted: composer.triggerSend(true)
 
-        ColumnLayout {
-            anchors.fill: parent
+        contentItem: ColumnLayout {
+            width: attachmentReminderDialog.availableWidth
             spacing: Kirigami.Units.smallSpacing
             Controls.Label {
                 text: "Your message mentions an attachment, but no files are attached. Do you want to send it anyway?"
