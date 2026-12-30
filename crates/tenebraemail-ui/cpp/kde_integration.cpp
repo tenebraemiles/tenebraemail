@@ -80,7 +80,7 @@ void tenebrae_pre_init_qt(void) {
 
 void tenebrae_init_kde_frameworks(const char* app_name, const char* version) {
     const QString qAppName = QString::fromUtf8(app_name ? app_name : "tenebraemail");
-    const QString qVersion = QString::fromUtf8(version ? version : "0.3.1");
+    const QString qVersion = QString::fromUtf8(version ? version : "0.3.2");
 
 #ifdef TENEBRAE_HAS_KF6_ICONTHEMES
     KIconTheme::initTheme();
