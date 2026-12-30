@@ -254,3 +254,39 @@ where
     client.quit().await?;
     Ok(fetched)
 }
+
+/// Permanently deletes a POP3 message by its `UIDL` (`DELE <num>` followed by `QUIT` to commit).
+pub async fn delete_message_by_uidl(
+    account: &AccountConfig,
+    password: &str,
+    target_uidl: &str,
+    strict_tls: bool,
+) -> Result<()> {
+    let _ = delete_messages_by_uidls(account, password, &[target_uidl.to_string()], strict_tls)
+        .await?;
+    Ok(())
+}
+
+/// Permanently deletes multiple POP3 messages by their `UIDL`s in a single session.
+pub async fn delete_messages_by_uidls(
+    account: &AccountConfig,
+    password: &str,
+    target_uidls: &[String],
+    strict_tls: bool,
+) -> Result<usize> {
+    if target_uidls.is_empty() {
+        return Ok(0);
+    }
+    let targets: std::collections::HashSet<&str> = target_uidls.iter().map(String::as_str).collect();
+    let mut client = Pop3Client::connect(account, password, strict_tls).await?;
+    let uidls = client.uidl().await?;
+    let mut deleted = 0usize;
+    for (num, uidl) in uidls {
+        if targets.contains(uidl.as_str()) {
+            client.dele(num).await?;
+            deleted += 1;
+        }
+    }
+    client.quit().await?;
+    Ok(deleted)
+}

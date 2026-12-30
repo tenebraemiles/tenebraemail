@@ -62,6 +62,7 @@ fn main() {
         "qml/ComposerDialog.qml",
         "qml/AccountDialog.qml",
         "qml/SettingsDialog.qml",
+        "qml/AboutDialog.qml",
         "qml/VaultUnlockDialog.qml",
     ];
     if has_qt_webengine {

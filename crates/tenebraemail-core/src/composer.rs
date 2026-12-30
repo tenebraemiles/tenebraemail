@@ -132,31 +132,63 @@ pub fn prepare_draft(
     default_html: bool,
     request_read_receipt: bool,
 ) -> DraftMessage {
+    // When replying/forwarding, automatically select the matching alias if the incoming
+    // email was addressed to one of this account's configured/discovered aliases.
+    let matched_alias = original.and_then(|orig| {
+        orig.envelope
+            .to
+            .iter()
+            .chain(orig.envelope.cc.iter())
+            .find_map(|rcpt| {
+                account
+                    .aliases
+                    .iter()
+                    .find(|al| al.email.trim().eq_ignore_ascii_case(rcpt.address.trim()))
+            })
+    });
+
+    let from_addr = if let Some(al) = matched_alias {
+        let name = if al.display_name.trim().is_empty() {
+            account.display_name.clone()
+        } else {
+            al.display_name.clone()
+        };
+        EmailAddress::new(Some(name), al.email.clone())
+    } else {
+        EmailAddress::new(Some(account.display_name.clone()), account.email.clone())
+    };
+
+    let effective_reply_to = matched_alias
+        .and_then(|al| al.reply_to.clone())
+        .or_else(|| account.reply_to.clone());
+
+    let effective_sig_plain = matched_alias
+        .and_then(|al| al.signature_plain.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(account.signature_plain.as_str());
+
     let mut draft = DraftMessage {
         id: uuid::Uuid::new_v4().to_string(),
         account_id: account.id.clone(),
-        from: Some(EmailAddress::new(
-            Some(account.display_name.clone()),
-            account.email.clone(),
-        )),
-        reply_to: account.reply_to.clone(),
+        from: Some(from_addr),
+        reply_to: effective_reply_to,
         is_html: default_html,
         request_read_receipt,
         updated_at: Utc::now(),
         ..Default::default()
     };
 
-    let sig_plain = if account.signature_plain.trim().is_empty() {
+    let sig_plain = if effective_sig_plain.trim().is_empty() {
         String::new()
     } else {
-        format!("\n\n-- \n{}", account.signature_plain.trim())
+        format!("\n\n-- \n{}", effective_sig_plain.trim())
     };
-    let sig_html = if !account.signature_html.trim().is_empty() {
+    let sig_html = if matched_alias.is_none() && !account.signature_html.trim().is_empty() {
         format!("<br><br><div class=\"signature\">-- <br>{}</div>", account.signature_html.trim())
-    } else if !account.signature_plain.trim().is_empty() {
+    } else if !effective_sig_plain.trim().is_empty() {
         format!(
             "<br><br><div class=\"signature\">-- <br>{}</div>",
-            escape_html(account.signature_plain.trim()).replace('\n', "<br>")
+            escape_html(effective_sig_plain.trim()).replace('\n', "<br>")
         )
     } else {
         String::new()
@@ -218,6 +250,9 @@ pub fn prepare_draft(
                     .map(|a| a.address.to_ascii_lowercase())
                     .collect();
                 seen.insert(own_email);
+                for al in &account.aliases {
+                    seen.insert(al.email.trim().to_ascii_lowercase());
+                }
 
                 for addr in env.to.iter().chain(env.cc.iter()) {
                     let lower = addr.address.to_ascii_lowercase();
@@ -570,6 +605,8 @@ mod tests {
             pop3_leave_on_server: true,
             sync_sent_folder: true,
             enabled: true,
+            notifications_enabled: true,
+            aliases: vec![],
         }
     }
 
@@ -607,5 +644,58 @@ mod tests {
         draft.to = vec!["bob@example.com".into()];
         draft.subject = "Hello\r\nBcc: attacker@evil.com".into();
         assert!(build_rfc5322_message(&draft, &acct).is_err());
+    }
+
+    #[test]
+    fn reply_auto_selects_matching_alias_and_excludes_from_reply_all() {
+        use crate::config::AccountAlias;
+        use crate::models::{MessageEnvelope, MessageFlags, SecurityMetadata};
+
+        let mut acct = test_account();
+        acct.aliases.push(AccountAlias {
+            email: "support@mydomain.com".into(),
+            display_name: "Alice Support".into(),
+            reply_to: None,
+            signature_plain: Some("Support Team".into()),
+            jmap_identity_id: Some("id-42".into()),
+        });
+
+        let orig = MessageDetail {
+            envelope: MessageEnvelope {
+                id: "m1".into(),
+                account_id: acct.id.clone(),
+                folder_id: "f1".into(),
+                remote_uid: "1".into(),
+                message_id_header: Some("<orig@client.org>".into()),
+                in_reply_to: None,
+                references: vec![],
+                subject: "Need help".into(),
+                from: vec![EmailAddress::new(Some("Client".into()), "client@org.com")],
+                to: vec![EmailAddress::new(None, "support@mydomain.com")],
+                cc: vec![EmailAddress::new(Some("Colleague".into()), "colleague@org.com")],
+                reply_to: vec![],
+                date: Utc::now(),
+                snippet: "Hi".into(),
+                flags: MessageFlags::default(),
+                has_attachments: false,
+                has_body_cached: true,
+                size_bytes: 120,
+                is_pinned: false,
+                security: SecurityMetadata::default(),
+            },
+            text_body: Some("Hi there".into()),
+            html_body_sanitized: None,
+            has_blocked_remote_images: false,
+            raw_html_available: false,
+            attachments: vec![],
+        };
+
+        let draft = prepare_draft(ComposeMode::ReplyAll, &acct, Some(&orig), false, false);
+        let from = draft.from.as_ref().unwrap();
+        assert_eq!(from.address, "support@mydomain.com");
+        assert_eq!(from.name.as_deref(), Some("Alice Support"));
+        assert!(draft.plain_body.contains("Support Team"));
+        assert!(draft.cc.iter().all(|c| !c.contains("support@mydomain.com")));
+        assert!(draft.cc.iter().any(|c| c.contains("colleague@org.com")));
     }
 }

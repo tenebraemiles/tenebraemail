@@ -704,21 +704,94 @@ impl EncryptedCache {
     }
 
     pub fn delete_message(&self, message_id: &str) -> Result<()> {
+        self.delete_message_and_siblings(message_id, false, None)
+    }
+
+    /// Deletes a cached message and optionally any sibling copies sharing the same
+    /// `message_id_hash` in other non-Trash folders (e.g. Gmail's `[Gmail]/All Mail`
+    /// and label folders when a message is moved to `[Gmail]/Trash`).
+    pub fn delete_message_and_siblings(
+        &self,
+        message_id: &str,
+        remove_non_trash_siblings: bool,
+        trash_folder_id: Option<&str>,
+    ) -> Result<()> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
-        let folder_id: Option<String> = tx
+        let target: Option<(String, String, Option<String>)> = tx
             .query_row(
-                "SELECT folder_id FROM messages WHERE id = ?1",
+                "SELECT account_id, folder_id, message_id_hash FROM messages WHERE id = ?1",
                 params![message_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
-        if let Some(fid) = folder_id {
+
+        let mut affected_folders: Vec<String> = Vec::new();
+        if let Some((account_id, folder_id, msg_hash)) = target {
+            affected_folders.push(folder_id);
+            tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+
+            if remove_non_trash_siblings {
+                if let Some(hash) = msg_hash {
+                    let mut sibling_ids: Vec<(String, String)> = Vec::new();
+                    {
+                        let mut stmt = tx.prepare(
+                            "SELECT id, folder_id FROM messages
+                             WHERE account_id = ?1 AND message_id_hash = ?2 AND id != ?3",
+                        )?;
+                        let rows = stmt.query_map(
+                            params![account_id, hash, message_id],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                        )?;
+                        for row in rows {
+                            let (sid, sfid) = row?;
+                            if trash_folder_id != Some(sfid.as_str()) {
+                                sibling_ids.push((sid, sfid));
+                            }
+                        }
+                    }
+                    for (sid, sfid) in sibling_ids {
+                        tx.execute("DELETE FROM messages WHERE id = ?1", params![sid])?;
+                        if !affected_folders.contains(&sfid) {
+                            affected_folders.push(sfid);
+                        }
+                    }
+                }
+            }
+        } else {
+            tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+        }
+
+        for fid in affected_folders {
             recompute_folder_counts_tx(&tx, &fid)?;
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Removes all cached messages belonging to `folder_id` and resets its counts to 0.
+    pub fn clear_folder_messages(&self, folder_id: &str) -> Result<usize> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let removed = tx.execute(
+            "DELETE FROM messages WHERE folder_id = ?1",
+            params![folder_id],
+        )?;
+        recompute_folder_counts_tx(&tx, folder_id)?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Lists all `remote_uid` values currently cached in `folder_id`.
+    pub fn list_folder_remote_uids(&self, folder_id: &str) -> Result<Vec<String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare("SELECT remote_uid FROM messages WHERE folder_id = ?1")?;
+        let rows = stmt.query_map(params![folder_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn delete_account_data(&self, account_id: &str) -> Result<()> {
@@ -1618,6 +1691,53 @@ mod tests {
 
         let (all_env, _, _) = cache.get_message("all-1").unwrap().unwrap();
         assert!(all_env.flags.seen);
+
+        // Deleting from Inbox with Gmail sibling cleanup removes both Inbox and All Mail copies.
+        cache
+            .delete_message_and_siblings("inbox-1", true, Some("acct1:[Gmail]/Trash"))
+            .unwrap();
+        assert!(cache.get_message("inbox-1").unwrap().is_none());
+        assert!(cache.get_message("all-1").unwrap().is_none());
+        let after_del_all = cache
+            .list_folders("acct1")
+            .unwrap()
+            .into_iter()
+            .find(|f| f.id == all_mail.id)
+            .unwrap();
+        assert_eq!(after_del_all.total_count, 0);
+
+        // Clearing a folder removes all messages in it and resets counts to 0.
+        let trash = Folder {
+            id: "acct1:[Gmail]/Trash".into(),
+            account_id: "acct1".into(),
+            name: "Trash".into(),
+            remote_path: "[Gmail]/Trash".into(),
+            full_path: "Trash".into(),
+            parent_path: None,
+            depth: 0,
+            selectable: true,
+            has_children: false,
+            role: FolderRole::Trash,
+            unread_count: 0,
+            total_count: 0,
+            uid_validity: None,
+        };
+        cache.upsert_folder(&trash).unwrap();
+        let mut t1 = sample_envelope("trash-1", "Trash Msg 1", 0);
+        t1.folder_id = trash.id.clone();
+        let mut t2 = sample_envelope("trash-2", "Trash Msg 2", 1);
+        t2.folder_id = trash.id.clone();
+        cache.upsert_message(&t1, None, &[], true, 1024).unwrap();
+        cache.upsert_message(&t2, None, &[], true, 1024).unwrap();
+        assert_eq!(cache.clear_folder_messages(&trash.id).unwrap(), 2);
+        let trash_after = cache
+            .list_folders("acct1")
+            .unwrap()
+            .into_iter()
+            .find(|f| f.id == trash.id)
+            .unwrap();
+        assert_eq!(trash_after.total_count, 0);
+        assert_eq!(trash_after.unread_count, 0);
     }
 
     #[test]

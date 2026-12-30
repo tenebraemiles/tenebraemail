@@ -11,8 +11,19 @@ Controls.Dialog {
     title: editingId.length > 0 ? "Edit Mail Account" : "Add Mail Account (Web OAuth2 / IMAP / POP3 / JMAP)"
     modal: true
     anchors.centerIn: parent
-    width: Math.min(720, parent ? parent.width - 40 : 720)
-    height: Math.min(740, parent ? parent.height - 40 : 740)
+    width: Math.min(860, parent ? parent.width - 40 : 860)
+    height: Math.min(760, parent ? parent.height - 40 : 760)
+
+    property var quickOAuthProviders: {
+        var out = []
+        for (var i = 0; i < oauthProviders.length; i++) {
+            var p = oauthProviders[i]
+            if (p && (p.id === "google" || p.id === "microsoft")) {
+                out.push(p)
+            }
+        }
+        return out
+    }
 
     property string editingId: ""
     property bool testInProgress: false
@@ -22,6 +33,23 @@ Controls.Dialog {
     property string activeProviderHint: ""
     property bool activeProviderHasEnvClientId: false
     property bool showAdvancedOAuth: false
+    property var aliasesList: []
+
+    Connections {
+        target: controller
+        function onAccountsJsonChanged() {
+            if (!dlg.opened || dlg.editingId.length === 0) return
+            try {
+                var arr = JSON.parse(controller.accountsJson)
+                for (var i = 0; i < arr.length; i++) {
+                    if (arr[i].id === dlg.editingId && arr[i].aliases) {
+                        dlg.aliasesList = arr[i].aliases.slice()
+                        return
+                    }
+                }
+            } catch (e) {}
+        }
+    }
 
     onClosed: {
         if (controller.webAuthInProgress) {
@@ -62,6 +90,10 @@ Controls.Dialog {
         syncSentCheck.checked = true
         autoCheckBox.checked = true
         checkIntervalSpin.value = 5
+        notificationsCheck.checked = true
+        aliasesList = []
+        aliasNameField.text = ""
+        aliasEmailField.text = ""
         testBanner.visible = false
         open()
     }
@@ -103,6 +135,10 @@ Controls.Dialog {
                            : 300
         autoCheckBox.checked = intervalSecs > 0
         checkIntervalSpin.value = intervalSecs > 0 ? Math.max(1, Math.min(1440, Math.round(intervalSecs / 60))) : 5
+        notificationsCheck.checked = acct.notifications_enabled !== undefined ? !!acct.notifications_enabled : true
+        aliasesList = (acct.aliases && acct.aliases.length > 0) ? acct.aliases.slice() : []
+        aliasNameField.text = ""
+        aliasEmailField.text = ""
         testBanner.visible = false
         open()
     }
@@ -233,7 +269,9 @@ Controls.Dialog {
             signature_above_quote: sigAboveCheck.checked,
             check_interval_secs: autoCheckBox.checked ? (checkIntervalSpin.value * 60) : 0,
             pop3_leave_on_server: popLeaveCheck.checked,
-            sync_sent_folder: syncSentCheck.checked
+            sync_sent_folder: syncSentCheck.checked,
+            notifications_enabled: notificationsCheck.checked,
+            aliases: aliasesList
         })
     }
 
@@ -292,7 +330,7 @@ Controls.Dialog {
                             spacing: 6
 
                             Repeater {
-                                model: dlg.oauthProviders
+                                model: dlg.quickOAuthProviders
                                 delegate: Controls.Button {
                                     required property var modelData
                                     text: modelData.name
@@ -372,14 +410,17 @@ Controls.Dialog {
                         visible: authCombo.currentIndex === 1 && dlg.activeProviderHasEnvClientId
                         Kirigami.FormData.label: "OAuth2 App:"
                         Layout.fillWidth: true
+                        spacing: Kirigami.Units.smallSpacing
                         Controls.Label {
                             text: "✓ Built-in OAuth2 Client ID configured"
                             color: Kirigami.Theme.positiveTextColor
                             font.bold: true
+                            wrapMode: Text.Wrap
                             Layout.fillWidth: true
+                            Layout.minimumWidth: 0
                         }
                         Controls.Button {
-                            text: dlg.showAdvancedOAuth ? "Hide Advanced" : "Advanced OAuth2 Credentials"
+                            text: dlg.showAdvancedOAuth ? "Hide Advanced" : "Advanced Credentials"
                             flat: true
                             onClicked: dlg.showAdvancedOAuth = !dlg.showAdvancedOAuth
                         }
@@ -627,6 +668,13 @@ Controls.Dialog {
                         }
                     }
 
+                    Controls.CheckBox {
+                        id: notificationsCheck
+                        Kirigami.FormData.label: "Notifications:"
+                        text: "Show desktop notifications for new messages"
+                        checked: true
+                    }
+
                     Kirigami.Separator {
                         Kirigami.FormData.isSection: true
                         Kirigami.FormData.label: "Identity & Signature"
@@ -651,6 +699,100 @@ Controls.Dialog {
                         id: sigAboveCheck
                         text: "Insert signature above quoted reply text"
                         checked: true
+                    }
+
+                    Kirigami.Separator {
+                        Kirigami.FormData.isSection: true
+                        Kirigami.FormData.label: "Sender Aliases / Identities"
+                    }
+
+                    ColumnLayout {
+                        Kirigami.FormData.label: "Aliases:"
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            Controls.TextField {
+                                id: aliasNameField
+                                Layout.preferredWidth: 160
+                                placeholderText: "Display name (optional)"
+                            }
+                            Controls.TextField {
+                                id: aliasEmailField
+                                Layout.fillWidth: true
+                                placeholderText: "alias@yourdomain.com"
+                            }
+                            Controls.Button {
+                                text: "Add Alias"
+                                icon.name: "list-add"
+                                enabled: aliasEmailField.text.trim().indexOf("@") > 0
+                                onClicked: {
+                                    var em = aliasEmailField.text.trim()
+                                    if (em.indexOf("@") <= 0) return
+                                    var next = dlg.aliasesList.slice()
+                                    for (var i = 0; i < next.length; i++) {
+                                        if ((next[i].email || "").toLowerCase() === em.toLowerCase()) return
+                                    }
+                                    next.push({
+                                        email: em,
+                                        display_name: aliasNameField.text.trim(),
+                                        reply_to: null,
+                                        signature_plain: null,
+                                        jmap_identity_id: null
+                                    })
+                                    dlg.aliasesList = next
+                                    aliasNameField.text = ""
+                                    aliasEmailField.text = ""
+                                }
+                            }
+                        }
+
+                        Controls.Button {
+                            visible: protoCombo.currentIndex === 2 && dlg.editingId.length > 0
+                            text: "Fetch Aliases from JMAP Server (Fastmail)"
+                            icon.name: "view-refresh"
+                            onClicked: controller.syncAccountAliases(dlg.editingId)
+                        }
+
+                        Repeater {
+                            model: dlg.aliasesList
+                            delegate: RowLayout {
+                                required property var modelData
+                                required property int index
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Controls.Label {
+                                    Layout.fillWidth: true
+                                    text: (modelData.display_name && modelData.display_name.length > 0)
+                                          ? (modelData.display_name + " <" + modelData.email + ">")
+                                          : modelData.email
+                                    elide: Text.ElideRight
+                                }
+                                Controls.ToolButton {
+                                    icon.name: "edit-delete"
+                                    Controls.ToolTip.visible: hovered
+                                    Controls.ToolTip.text: "Remove alias"
+                                    onClicked: {
+                                        var next = dlg.aliasesList.slice()
+                                        next.splice(index, 1)
+                                        dlg.aliasesList = next
+                                    }
+                                }
+                            }
+                        }
+
+                        Controls.Label {
+                            visible: dlg.aliasesList.length === 0
+                            text: protoCombo.currentIndex === 2
+                                  ? "JMAP accounts (like Fastmail) automatically discover aliases on sync, or you can add aliases manually above."
+                                  : "Add any email aliases for this account above to choose them in the Composer and auto-select them on Reply."
+                            font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
+                            opacity: 0.7
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                        }
                     }
                 }
             }

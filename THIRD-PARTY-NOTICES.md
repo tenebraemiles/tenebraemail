@@ -1,13 +1,27 @@
 # Third-party notices
 
-TenebraeMail is built on the work of many open-source projects. This file lists every Rust crate
-it uses, generated from Cargo's metadata by `scripts/third_party_notices.py` (re-run it after
-changing dependencies). Qt 6 and KDE Frameworks 6 are used as system libraries (or bundled per
-platform package).
+TenebraeMail is built on the work of many open-source projects. This file lists the system/UI
+frameworks and every Rust crate it uses, generated from Cargo's metadata by
+`scripts/third_party_notices.py` (re-run it after changing dependencies).
 
 Their copyright notices and license texts are reproduced in the **License texts** section below.
 A license given as "A OR B" lets you choose either. TenebraeMail itself is licensed under
-GPL-3.0-or-later (see `LICENSE`), which is compatible with all of these licenses.
+**GPL-3.0-or-later** (see `LICENSE`), which is compatible with every framework and crate listed
+below (including permissive licenses such as MIT, Apache-2.0, BSD, ISC, Zlib, 0BSD, Unicode-3.0,
+CDLA-Permissive-2.0, Public Domain, as well as weak-copyleft licenses MPL-2.0, LGPL-2.0+,
+LGPL-2.1+, and LGPL-3.0).
+
+## System & UI Frameworks
+
+Dynamically linked as system libraries on Linux or bundled per platform package on Windows:
+
+| Project | Copyright / Maintainer | License | Source |
+| --- | --- | --- | --- |
+| Qt 6 (QtCore, QtGui, QtWidgets, QtQml, QtQuick, QtQuickControls2, QtSvg, QtWebEngineQuick) | The Qt Company Ltd. and contributors | LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only | <https://www.qt.io/> |
+| KDE Frameworks 6 (Kirigami, KCoreAddons, KI18n, KIconThemes, KNotifications, KStatusNotifierItem, qqc2-desktop-style) | KDE Community | LGPL-2.0-or-later / LGPL-2.1-or-later / LGPL-3.0-or-later | <https://invent.kde.org/frameworks> |
+| Breeze Icons | KDE Community | LGPL-3.0-or-later | <https://invent.kde.org/frameworks/breeze-icons> |
+| CXX-Qt | Klarälvdalens Datakonsult AB (KDAB) | MIT OR Apache-2.0 | <https://github.com/KDAB/cxx-qt> |
+| SQLite (bundled via `libsqlite3-sys` / `rusqlite`) | SQLite Consortium / D. Richard Hipp | Public Domain (blessing) | <https://www.sqlite.org/> |
 
 ## Compiled into TenebraeMail (360 crates)
 
@@ -2307,7 +2321,7 @@ THE SOFTWARE.
 
 ### LICENSE
 
-Used by: webpki-roots 1.0.12, webpki-roots 0.26.11
+Used by: webpki-roots 0.26.11, webpki-roots 1.0.12
 
 ```text
 # Community Data License Agreement - Permissive - Version 2.0
@@ -2868,7 +2882,7 @@ Apache License
 
 ### LICENSE-APACHE
 
-Used by: aead 0.5.2, aes 0.8.4, ahash 0.8.17, argon2 0.5.3, async-channel 1.9.0, async-channel 2.5.0, async-compression 0.4.56, async-imap 0.12.0, async-io 2.7.0, async-lock 3.5.0, async-process 2.6.0, async-recursion 1.2.0, async-signal 0.2.15, async-task 4.8.0, atomic-waker 1.1.2, base64 0.23.1, base64 0.22.1, base64ct 1.8.3, bitflags 2.13.3, blake2 0.10.6, block-buffer 0.10.4, block-padding 0.3.3, blocking 1.7.0, bumpalo 3.20.4, cbc 0.1.2, cfg-if 1.0.5, chacha20 0.10.2, chacha20 0.9.1, chacha20poly1305 0.10.1, cipher 0.4.4, clang-format 0.3.0, codespan-reporting 0.13.1, compression-codecs 0.4.51, compression-core 0.4.34, concurrent-queue 2.5.0, core-foundation 0.10.1, core-foundation-sys 0.8.7, core_detect 1.0.0, cpufeatures 0.3.2, cpufeatures 0.2.17, crossbeam-utils 0.8.23, crypto-common 0.1.7, cxx-qt 0.10.0, cxx-qt-gen 0.10.0, cxx-qt-lib 0.10.0, cxx-qt-macro 0.10.0, dbus-secret-service 4.2.1, digest 0.10.7, displaydoc 0.2.7, email-encoding 0.4.4, email_address 0.3.1, encodify 1.0.4, encoding_rs 0.8.44, equivalent 1.0.3, errno 0.3.15, event-listener 2.5.3, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, flate2 1.2.0, form_urlencoded 1.2.3, futures-lite 2.7.0, gethostname 1.1.0, hashbrown 0.17.2, hashbrown 0.14.5, hashify 0.3.3, hashlink 0.9.1, hermit-abi 0.5.3, hkdf 0.12.4, hmac 0.12.1, html5ever 0.40.1, httparse 1.10.1, httpdate 1.0.4, hyper-rustls 0.27.11, idna 1.1.0, idna_adapter 1.2.2, imap-proto 0.17.0, indexmap 2.15.0, inout 0.1.4, js-sys 0.3.108, lazy_static 1.5.1, linux-raw-sys 0.12.1, lock_api 0.4.14, log 0.4.35, lru-slab 0.1.3, mail-builder 2.1.0, mail-parser 1.1.2, maplit 1.0.2, markup5ever 0.40.0, mime 0.3.18, multiversion_no_op 1.0.0, num 0.4.3, num-bigint 0.4.8, num-complex 0.4.6, num-integer 0.1.47, num-iter 0.1.46, num-rational 0.4.2, num-traits 0.2.19, once_cell 1.21.4, opaque-debug 0.3.1, openssl-probe 0.2.2, ordered-stream 0.2.1, parking 2.2.1, parking_lot 0.12.5, parking_lot_core 0.9.12, password-hash 0.5.0, percent-encoding 2.3.2, piper 0.2.5, polling 3.12.0, poly1305 0.8.0, quinn 0.11.12, quinn-proto 0.11.19, quinn-udp 0.5.16, r-efi 7.2.0, regex-automata 0.4.19, regex-syntax 0.8.12, rustix 1.1.7, rustls 0.23.49, rustls-native-certs 0.8.5, scopeguard 1.2.0, secret-service 4.0.0, security-framework 3.7.0, security-framework-sys 2.17.0, self_cell 1.3.0, sha1 0.10.7, sha2 0.10.9, signal-hook-registry 1.4.9, siphasher 1.0.6, smallvec 1.16.7, socket2 0.6.7, stable_deref_trait 1.2.1, static_assertions 1.1.0, stop-token 0.7.0, string_cache 0.11.0, tempfile 3.27.0, tendril 0.5.1, thread_local 1.1.10, tinyvec 1.13.3, unicase 2.10.0, unicode-segmentation 1.14.0, unicode-width 0.2.3, universal-hash 0.5.1, url 2.5.9, utf8_iter 1.1.0, utf_types 1.0.0, uuid 1.30.0, wasi 0.11.1+wasi-snapshot-preview1, wasm-bindgen 0.2.131, wasm-bindgen-futures 0.4.81, wasm-bindgen-macro 0.2.131, wasm-bindgen-macro-support 0.2.131, wasm-bindgen-shared 0.2.131, web-sys 0.3.108, web_atoms 0.3.0, zeroize 1.9.2, zeroize_derive 1.5.0
+Used by: aead 0.5.2, aes 0.8.4, ahash 0.8.17, argon2 0.5.3, async-channel 1.9.0, async-channel 2.5.0, async-compression 0.4.56, async-imap 0.12.0, async-io 2.7.0, async-lock 3.5.0, async-process 2.6.0, async-recursion 1.2.0, async-signal 0.2.15, async-task 4.8.0, atomic-waker 1.1.2, base64 0.23.1, base64 0.22.1, base64ct 1.8.3, bitflags 2.13.3, blake2 0.10.6, block-buffer 0.10.4, block-padding 0.3.3, blocking 1.7.0, bumpalo 3.20.4, cbc 0.1.2, cfg-if 1.0.5, chacha20 0.9.1, chacha20 0.10.2, chacha20poly1305 0.10.1, cipher 0.4.4, clang-format 0.3.0, codespan-reporting 0.13.1, compression-codecs 0.4.51, compression-core 0.4.34, concurrent-queue 2.5.0, core-foundation 0.10.1, core-foundation-sys 0.8.7, core_detect 1.0.0, cpufeatures 0.3.2, cpufeatures 0.2.17, crossbeam-utils 0.8.23, crypto-common 0.1.7, cxx-qt 0.10.0, cxx-qt-gen 0.10.0, cxx-qt-lib 0.10.0, cxx-qt-macro 0.10.0, dbus-secret-service 4.2.1, digest 0.10.7, displaydoc 0.2.7, email-encoding 0.4.4, email_address 0.3.1, encodify 1.0.4, encoding_rs 0.8.44, equivalent 1.0.3, errno 0.3.15, event-listener 2.5.3, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, flate2 1.2.0, form_urlencoded 1.2.3, futures-lite 2.7.0, gethostname 1.1.0, hashbrown 0.14.5, hashbrown 0.17.2, hashify 0.3.3, hashlink 0.9.1, hermit-abi 0.5.3, hkdf 0.12.4, hmac 0.12.1, html5ever 0.40.1, httparse 1.10.1, httpdate 1.0.4, hyper-rustls 0.27.11, idna 1.1.0, idna_adapter 1.2.2, imap-proto 0.17.0, indexmap 2.15.0, inout 0.1.4, js-sys 0.3.108, lazy_static 1.5.1, linux-raw-sys 0.12.1, lock_api 0.4.14, log 0.4.35, lru-slab 0.1.3, mail-builder 2.1.0, mail-parser 1.1.2, maplit 1.0.2, markup5ever 0.40.0, mime 0.3.18, multiversion_no_op 1.0.0, num 0.4.3, num-bigint 0.4.8, num-complex 0.4.6, num-integer 0.1.47, num-iter 0.1.46, num-rational 0.4.2, num-traits 0.2.19, once_cell 1.21.4, opaque-debug 0.3.1, openssl-probe 0.2.2, ordered-stream 0.2.1, parking 2.2.1, parking_lot 0.12.5, parking_lot_core 0.9.12, password-hash 0.5.0, percent-encoding 2.3.2, piper 0.2.5, polling 3.12.0, poly1305 0.8.0, quinn 0.11.12, quinn-proto 0.11.19, quinn-udp 0.5.16, r-efi 7.2.0, regex-automata 0.4.19, regex-syntax 0.8.12, rustix 1.1.7, rustls 0.23.49, rustls-native-certs 0.8.5, scopeguard 1.2.0, secret-service 4.0.0, security-framework 3.7.0, security-framework-sys 2.17.0, self_cell 1.3.0, sha1 0.10.7, sha2 0.10.9, signal-hook-registry 1.4.9, siphasher 1.0.6, smallvec 1.16.7, socket2 0.6.7, stable_deref_trait 1.2.1, static_assertions 1.1.0, stop-token 0.7.0, string_cache 0.11.0, tempfile 3.27.0, tendril 0.5.1, thread_local 1.1.10, tinyvec 1.13.3, unicase 2.10.0, unicode-segmentation 1.14.0, unicode-width 0.2.3, universal-hash 0.5.1, url 2.5.9, utf8_iter 1.1.0, utf_types 1.0.0, uuid 1.30.0, wasi 0.11.1+wasi-snapshot-preview1, wasm-bindgen 0.2.131, wasm-bindgen-futures 0.4.81, wasm-bindgen-macro 0.2.131, wasm-bindgen-macro-support 0.2.131, wasm-bindgen-shared 0.2.131, web-sys 0.3.108, web_atoms 0.3.0, zeroize 1.9.2, zeroize_derive 1.5.0
 
 ```text
 Apache License
@@ -3293,7 +3307,7 @@ Apache License
 
 ### LICENSE-APACHE
 
-Used by: async-trait 0.1.95, cxx 1.0.206, cxx-gen 0.7.206, cxxbridge-macro 1.0.206, dtoa 1.0.11, indoc 2.0.9, itoa 1.0.19, libc 0.2.192, link-cplusplus 1.0.12, miniz_oxide 0.9.1, pin-project 1.2.0, pin-project-internal 1.2.0, pin-project-lite 0.2.19, proc-macro2 1.0.113, quote 1.0.47, rustc-hash 2.1.5, ryu 1.0.23, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, serde_repr 0.1.21, serde_urlencoded 0.7.1, simdutf8 0.1.5, syn 2.0.119, syn 3.0.12, sync_wrapper 1.0.3, thiserror 1.0.69, thiserror 2.0.27, thiserror-impl 2.0.27, thiserror-impl 1.0.69, unicode-ident 1.0.27
+Used by: async-trait 0.1.95, cxx 1.0.206, cxx-gen 0.7.206, cxxbridge-macro 1.0.206, dtoa 1.0.11, indoc 2.0.9, itoa 1.0.19, libc 0.2.192, link-cplusplus 1.0.12, miniz_oxide 0.9.1, pin-project 1.2.0, pin-project-internal 1.2.0, pin-project-lite 0.2.19, proc-macro2 1.0.113, quote 1.0.47, rustc-hash 2.1.5, ryu 1.0.23, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, serde_repr 0.1.21, serde_urlencoded 0.7.1, simdutf8 0.1.5, syn 2.0.119, syn 3.0.12, sync_wrapper 1.0.3, thiserror 2.0.27, thiserror 1.0.69, thiserror-impl 1.0.69, thiserror-impl 2.0.27, unicode-ident 1.0.27
 
 ```text
 Apache License
@@ -4043,7 +4057,7 @@ limitations under the License.
 
 ### LICENSE-APACHE
 
-Used by: getrandom 0.2.17, getrandom 0.4.4, rand_chacha 0.3.1
+Used by: getrandom 0.4.4, getrandom 0.2.17, rand_chacha 0.3.1
 
 ```text
 Apache License
@@ -7332,7 +7346,7 @@ Apache License
 
 ### license-apache-2.0
 
-Used by: windows-core 0.62.2, windows-implement 0.60.2, windows-interface 0.59.3, windows-link 0.101.0, windows-link 0.2.1, windows-result 0.4.1, windows-strings 0.5.1, windows-sys 0.59.0, windows-sys 0.52.0, windows-sys 0.101.0, windows-sys 0.61.2, windows-sys 0.60.2, windows-targets 0.52.6, windows-targets 0.53.5, windows_aarch64_gnullvm 0.53.1, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.53.1, windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.52.6, windows_i686_gnu 0.53.1, windows_i686_gnullvm 0.53.1, windows_i686_gnullvm 0.52.6, windows_i686_msvc 0.53.1, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.52.6, windows_x86_64_gnu 0.53.1, windows_x86_64_gnullvm 0.52.6, windows_x86_64_gnullvm 0.53.1, windows_x86_64_msvc 0.53.1, windows_x86_64_msvc 0.52.6
+Used by: windows-core 0.62.2, windows-implement 0.60.2, windows-interface 0.59.3, windows-link 0.101.0, windows-link 0.2.1, windows-result 0.4.1, windows-strings 0.5.1, windows-sys 0.60.2, windows-sys 0.59.0, windows-sys 0.61.2, windows-sys 0.101.0, windows-sys 0.52.0, windows-targets 0.52.6, windows-targets 0.53.5, windows_aarch64_gnullvm 0.53.1, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.52.6, windows_aarch64_msvc 0.53.1, windows_i686_gnu 0.53.1, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6, windows_i686_gnullvm 0.53.1, windows_i686_msvc 0.53.1, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.53.1, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.53.1, windows_x86_64_gnullvm 0.52.6, windows_x86_64_msvc 0.52.6, windows_x86_64_msvc 0.53.1
 
 ```text
 Apache License
@@ -8472,7 +8486,7 @@ THIS SOFTWARE.
 
 ### LICENSE-MIT
 
-Used by: adler2 2.0.1, async-channel 1.9.0, async-channel 2.5.0, async-io 2.7.0, async-lock 3.5.0, async-process 2.6.0, async-recursion 1.2.0, async-signal 0.2.15, async-task 4.8.0, async-trait 0.1.95, atomic-waker 1.1.2, blocking 1.7.0, concurrent-queue 2.5.0, cxx 1.0.206, cxx-gen 0.7.206, cxxbridge-macro 1.0.206, displaydoc 0.2.7, dtoa 1.0.11, endi 1.1.1, event-listener 2.5.3, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, futures-lite 2.7.0, hermit-abi 0.5.3, indoc 2.0.9, itoa 1.0.19, lazy_static 1.5.1, link-cplusplus 1.0.12, linux-raw-sys 0.12.1, once_cell 1.21.4, ordered-stream 0.2.1, parking 2.2.1, pin-project 1.2.0, pin-project-internal 1.2.0, pin-project-lite 0.2.19, piper 0.2.5, polling 3.12.0, proc-macro-crate 3.5.0, proc-macro2 1.0.113, quote 1.0.47, rustc-hash 2.1.5, rustix 1.1.7, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, serde_repr 0.1.21, siphasher 1.0.6, syn 2.0.119, syn 3.0.12, thiserror 1.0.69, thiserror 2.0.27, thiserror-impl 2.0.27, thiserror-impl 1.0.69, tinyvec 1.13.3, unicode-ident 1.0.27, wasi 0.11.1+wasi-snapshot-preview1, winnow 1.0.5, winnow 0.7.15, xdg-home 1.3.0, zbus_names 3.0.0, zmij 1.0.23, zvariant_utils 2.1.0
+Used by: adler2 2.0.1, async-channel 1.9.0, async-channel 2.5.0, async-io 2.7.0, async-lock 3.5.0, async-process 2.6.0, async-recursion 1.2.0, async-signal 0.2.15, async-task 4.8.0, async-trait 0.1.95, atomic-waker 1.1.2, blocking 1.7.0, concurrent-queue 2.5.0, cxx 1.0.206, cxx-gen 0.7.206, cxxbridge-macro 1.0.206, displaydoc 0.2.7, dtoa 1.0.11, endi 1.1.1, event-listener 2.5.3, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, futures-lite 2.7.0, hermit-abi 0.5.3, indoc 2.0.9, itoa 1.0.19, lazy_static 1.5.1, link-cplusplus 1.0.12, linux-raw-sys 0.12.1, once_cell 1.21.4, ordered-stream 0.2.1, parking 2.2.1, pin-project 1.2.0, pin-project-internal 1.2.0, pin-project-lite 0.2.19, piper 0.2.5, polling 3.12.0, proc-macro-crate 3.5.0, proc-macro2 1.0.113, quote 1.0.47, rustc-hash 2.1.5, rustix 1.1.7, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, serde_repr 0.1.21, siphasher 1.0.6, syn 2.0.119, syn 3.0.12, thiserror 2.0.27, thiserror 1.0.69, thiserror-impl 1.0.69, thiserror-impl 2.0.27, tinyvec 1.13.3, unicode-ident 1.0.27, wasi 0.11.1+wasi-snapshot-preview1, winnow 1.0.5, winnow 0.7.15, xdg-home 1.3.0, zbus_names 3.0.0, zmij 1.0.23, zvariant_utils 2.1.0
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -9984,7 +9998,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### LICENSE-MIT
 
-Used by: hashbrown 0.17.2, hashbrown 0.14.5
+Used by: hashbrown 0.14.5, hashbrown 0.17.2
 
 ```text
 Copyright (c) 2016 Amanieu d'Antras
@@ -11053,7 +11067,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ### LICENSE-MIT
 
-Used by: serde_spanned 0.6.9, toml 0.8.23, toml_datetime 1.1.3+spec-1.1.0, toml_datetime 0.6.11, toml_edit 0.22.27, toml_edit 0.25.22+spec-1.1.0, toml_parser 1.1.7+spec-1.1.0, toml_write 0.1.2
+Used by: serde_spanned 0.6.9, toml 0.8.23, toml_datetime 0.6.11, toml_datetime 1.1.3+spec-1.1.0, toml_edit 0.22.27, toml_edit 0.25.22+spec-1.1.0, toml_parser 1.1.7+spec-1.1.0, toml_write 0.1.2
 
 ```text
 Copyright (c) Individual contributors
@@ -11605,7 +11619,7 @@ THE SOFTWARE.
 
 ### license-mit
 
-Used by: windows-core 0.62.2, windows-implement 0.60.2, windows-interface 0.59.3, windows-link 0.101.0, windows-link 0.2.1, windows-result 0.4.1, windows-strings 0.5.1, windows-sys 0.59.0, windows-sys 0.52.0, windows-sys 0.101.0, windows-sys 0.61.2, windows-sys 0.60.2, windows-targets 0.52.6, windows-targets 0.53.5, windows_aarch64_gnullvm 0.53.1, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.53.1, windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.52.6, windows_i686_gnu 0.53.1, windows_i686_gnullvm 0.53.1, windows_i686_gnullvm 0.52.6, windows_i686_msvc 0.53.1, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.52.6, windows_x86_64_gnu 0.53.1, windows_x86_64_gnullvm 0.52.6, windows_x86_64_gnullvm 0.53.1, windows_x86_64_msvc 0.53.1, windows_x86_64_msvc 0.52.6
+Used by: windows-core 0.62.2, windows-implement 0.60.2, windows-interface 0.59.3, windows-link 0.101.0, windows-link 0.2.1, windows-result 0.4.1, windows-strings 0.5.1, windows-sys 0.60.2, windows-sys 0.59.0, windows-sys 0.61.2, windows-sys 0.101.0, windows-sys 0.52.0, windows-targets 0.52.6, windows-targets 0.53.5, windows_aarch64_gnullvm 0.53.1, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.52.6, windows_aarch64_msvc 0.53.1, windows_i686_gnu 0.53.1, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6, windows_i686_gnullvm 0.53.1, windows_i686_msvc 0.53.1, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.53.1, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.53.1, windows_x86_64_gnullvm 0.52.6, windows_x86_64_msvc 0.52.6, windows_x86_64_msvc 0.53.1
 
 ```text
 MIT License

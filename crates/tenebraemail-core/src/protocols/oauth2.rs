@@ -20,6 +20,10 @@ use url::Url;
 pub const DEFAULT_GOOGLE_CLIENT_ID: &str =
     "439674537537-9gq3f4udiqoh4en8gepbvc9020sqi6ec.apps.googleusercontent.com";
 
+/// Built-in public Desktop OAuth 2.0 Client ID for Microsoft / Outlook / Office 365.
+/// Can be overridden at build time (`TENEBRAE_MICROSOFT_CLIENT_ID`), runtime env var, or in UI.
+pub const DEFAULT_MICROSOFT_CLIENT_ID: &str = "9793eb8f-590f-4ce3-912b-7cdcc3fce8bb";
+
 /// Built-in public Desktop OAuth 2.0 Client ID for Yahoo Mail.
 /// Can be overridden at build time (`TENEBRAE_YAHOO_CLIENT_ID`), runtime env var, or in UI.
 pub const DEFAULT_YAHOO_CLIENT_ID: &str =
@@ -69,7 +73,7 @@ pub fn known_oauth_providers() -> Vec<OAuthProviderDescriptor> {
             default_smtp_port: 587,
             default_smtp_tls: TlsMode::StartTls,
             has_env_client_id: default_client_id("microsoft").is_some(),
-            setup_hint: "Register a Public Client (Mobile/Desktop redirect http://localhost) in Microsoft Entra ID (or set TENEBRAE_MICROSOFT_CLIENT_ID).".into(),
+            setup_hint: "Built-in TenebraeMail Microsoft Public Client ID is ready. Click 'Sign in with Browser' to authorize Outlook, Hotmail, Live, or Office 365.".into(),
         },
         OAuthProviderDescriptor {
             id: "yahoo".into(),
@@ -167,7 +171,9 @@ pub fn default_client_id(provider_id: &str) -> Option<String> {
     }
     let compile_time = match provider_id.to_ascii_lowercase().as_str() {
         "google" => option_env!("TENEBRAE_GOOGLE_CLIENT_ID").or(Some(DEFAULT_GOOGLE_CLIENT_ID)),
-        "microsoft" => option_env!("TENEBRAE_MICROSOFT_CLIENT_ID"),
+        "microsoft" => {
+            option_env!("TENEBRAE_MICROSOFT_CLIENT_ID").or(Some(DEFAULT_MICROSOFT_CLIENT_ID))
+        }
         "yahoo" => option_env!("TENEBRAE_YAHOO_CLIENT_ID").or(Some(DEFAULT_YAHOO_CLIENT_ID)),
         "zoho" => option_env!("TENEBRAE_ZOHO_CLIENT_ID"),
         "aol" => option_env!("TENEBRAE_AOL_CLIENT_ID"),
@@ -240,6 +246,7 @@ pub struct PendingWebAuth {
     pub authorize_url: String,
     pub redirect_uri: String,
     listener: TcpListener,
+    ipv6_listener: Option<TcpListener>,
     state: String,
     code_verifier: String,
     provider_id: String,
@@ -355,7 +362,21 @@ pub async fn start_web_authorization(req: WebAuthRequest) -> Result<PendingWebAu
         .local_addr()
         .map_err(|e| MailError::OAuth2(e.to_string()))?
         .port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    // For `http://localhost:{port}` (Microsoft), also bind `[::1]:{port}` when available so
+    // browsers that prefer IPv6 loopback connect immediately without waiting for fallback.
+    let ipv6_listener = if provider_id == "microsoft" {
+        TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port))
+            .await
+            .ok()
+    } else {
+        None
+    };
+    // Microsoft Entra ID public-client apps register `http://localhost` (dynamic port, root path).
+    let redirect_uri = if provider_id == "microsoft" {
+        format!("http://localhost:{port}")
+    } else {
+        format!("http://127.0.0.1:{port}/callback")
+    };
 
     let (code_verifier, code_challenge) = generate_pkce_pair();
     let state = generate_state_nonce();
@@ -392,6 +413,7 @@ pub async fn start_web_authorization(req: WebAuthRequest) -> Result<PendingWebAu
         authorize_url: url.to_string(),
         redirect_uri,
         listener,
+        ipv6_listener,
         state,
         code_verifier,
         provider_id,
@@ -483,13 +505,22 @@ impl PendingWebAuth {
     }
 
     async fn wait_for_callback_code(&self, wait_timeout: Duration) -> Result<String> {
-        let (mut socket, _) = timeout(wait_timeout, self.listener.accept())
-            .await
-            .map_err(|_| {
-                MailError::OAuth2(
-                    "Timed out waiting for web sign-in callback from browser".to_string(),
-                )
-            })??;
+        let mut socket = timeout(wait_timeout, async {
+            if let Some(ref v6) = self.ipv6_listener {
+                tokio::select! {
+                    r = self.listener.accept() => r.map(|(s, _)| s),
+                    r = v6.accept() => r.map(|(s, _)| s),
+                }
+            } else {
+                self.listener.accept().await.map(|(s, _)| s)
+            }
+        })
+        .await
+        .map_err(|_| {
+            MailError::OAuth2(
+                "Timed out waiting for web sign-in callback from browser".to_string(),
+            )
+        })??;
 
         let mut reader = BufReader::new(&mut socket);
         let mut request_line = String::new();

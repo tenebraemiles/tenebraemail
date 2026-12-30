@@ -15,6 +15,7 @@ mkdir -p \
   "$STAGE/usr/bin" \
   "$STAGE/usr/share/applications" \
   "$STAGE/usr/share/icons/hicolor/scalable/apps" \
+  "$STAGE/usr/share/knotifications6" \
   "$STAGE/usr/share/doc/tenebraemail"
 
 install -m755 "$BIN_PATH" "$STAGE/usr/bin/tenebraemail"
@@ -22,7 +23,10 @@ install -m644 data/org.tenebraemail.app.desktop \
   "$STAGE/usr/share/applications/org.tenebraemail.app.desktop"
 install -m644 data/icons/hicolor/scalable/apps/org.tenebraemail.app.svg \
   "$STAGE/usr/share/icons/hicolor/scalable/apps/org.tenebraemail.app.svg"
+install -m644 data/tenebraemail.notifyrc \
+  "$STAGE/usr/share/knotifications6/tenebraemail.notifyrc"
 install -m644 LICENSE "$STAGE/usr/share/doc/tenebraemail/copyright"
+install -m644 THIRD-PARTY-NOTICES.md "$STAGE/usr/share/doc/tenebraemail/THIRD-PARTY-NOTICES.md"
 
 INSTALLED_KB="$(du -sk "$STAGE/usr" | awk '{print $1}')"
 

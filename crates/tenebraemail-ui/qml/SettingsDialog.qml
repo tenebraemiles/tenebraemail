@@ -9,15 +9,124 @@ Controls.Dialog {
     required property var accounts
     property var themes: []
     property var appearanceCfg: ({})
+    property var shortcutsCfg: ({})
+
+    property string recordingShortcutKey: ""
+    property string shortcutNoticeText: ""
+
+    readonly property var shortcutDefinitions: [
+        { key: "new_message", label: "New Message", desc: "Open the mail composer" },
+        { key: "get_messages", label: "Get New Messages", desc: "Sync current account for new mail" },
+        { key: "reply", label: "Reply", desc: "Reply to the selected email" },
+        { key: "reply_all", label: "Reply All", desc: "Reply to all recipients" },
+        { key: "forward", label: "Forward", desc: "Forward the selected email" },
+        { key: "delete_message", label: "Delete Message", desc: "Move selected email to Trash / delete" },
+        { key: "toggle_read", label: "Mark Read / Unread", desc: "Toggle read state of selected email" },
+        { key: "toggle_star", label: "Star / Unstar", desc: "Toggle starred flag on selected email" },
+        { key: "toggle_pin", label: "Pin / Unpin", desc: "Pin selected email in local cache" },
+        { key: "focus_search", label: "Focus Search", desc: "Jump to the message search bar" },
+        { key: "next_message", label: "Next Message", desc: "Select the next message in the list" },
+        { key: "prev_message", label: "Previous Message", desc: "Select the previous message in the list" },
+        { key: "toggle_sidebar", label: "Toggle Folder Sidebar", desc: "Show or hide the left folder panel" },
+        { key: "open_settings", label: "Open Settings", desc: "Open TenebraeMail Settings" },
+        { key: "quit", label: "Quit Application", desc: "Exit TenebraeMail completely" }
+    ]
+
+    function keyEventToSequence(event) {
+        var k = event.key
+        if (k === Qt.Key_Control || k === Qt.Key_Shift || k === Qt.Key_Alt || k === Qt.Key_Meta || k === Qt.Key_AltGr) {
+            return ""
+        }
+        var parts = []
+        if (event.modifiers & Qt.ControlModifier) parts.push("Ctrl")
+        if (event.modifiers & Qt.AltModifier) parts.push("Alt")
+        if (event.modifiers & Qt.ShiftModifier) parts.push("Shift")
+        if (event.modifiers & Qt.MetaModifier) parts.push("Meta")
+
+        var keyName = ""
+        if (k >= Qt.Key_F1 && k <= Qt.Key_F12) {
+            keyName = "F" + (k - Qt.Key_F1 + 1)
+        } else if (k >= Qt.Key_A && k <= Qt.Key_Z) {
+            keyName = String.fromCharCode(65 + (k - Qt.Key_A))
+        } else if (k >= Qt.Key_0 && k <= Qt.Key_9) {
+            keyName = String.fromCharCode(48 + (k - Qt.Key_0))
+        } else {
+            switch (k) {
+                case Qt.Key_Delete: keyName = "Delete"; break
+                case Qt.Key_Backspace: keyName = "Backspace"; break
+                case Qt.Key_Insert: keyName = "Insert"; break
+                case Qt.Key_Home: keyName = "Home"; break
+                case Qt.Key_End: keyName = "End"; break
+                case Qt.Key_PageUp: keyName = "PgUp"; break
+                case Qt.Key_PageDown: keyName = "PgDown"; break
+                case Qt.Key_Up: keyName = "Up"; break
+                case Qt.Key_Down: keyName = "Down"; break
+                case Qt.Key_Left: keyName = "Left"; break
+                case Qt.Key_Right: keyName = "Right"; break
+                case Qt.Key_Return:
+                case Qt.Key_Enter: keyName = "Return"; break
+                case Qt.Key_Tab: keyName = "Tab"; break
+                case Qt.Key_Space: keyName = "Space"; break
+                case Qt.Key_Comma: keyName = ","; break
+                case Qt.Key_Period: keyName = "."; break
+                case Qt.Key_Slash: keyName = "/"; break
+                case Qt.Key_Backslash: keyName = "\\"; break
+                case Qt.Key_Semicolon: keyName = ";"; break
+                case Qt.Key_Apostrophe: keyName = "'"; break
+                case Qt.Key_BracketLeft: keyName = "["; break
+                case Qt.Key_BracketRight: keyName = "]"; break
+                case Qt.Key_Minus: keyName = "-"; break
+                case Qt.Key_Equal: keyName = "="; break
+                case Qt.Key_QuoteLeft: keyName = "`"; break
+                default:
+                    if (event.text && event.text.length === 1 && event.text.charCodeAt(0) >= 33 && event.text.charCodeAt(0) <= 126) {
+                        keyName = event.text.toUpperCase()
+                    }
+                    break
+            }
+        }
+        if (keyName.length === 0) return ""
+        parts.push(keyName)
+        return parts.join("+")
+    }
+
+    function assignShortcut(actionKey, sequence) {
+        var next = Object.assign({}, shortcutsCfg)
+        var clearedLabel = ""
+        if (sequence && sequence.length > 0) {
+            var norm = sequence.toLowerCase()
+            for (var i = 0; i < shortcutDefinitions.length; i++) {
+                var def = shortcutDefinitions[i]
+                if (def.key !== actionKey && next[def.key] && next[def.key].toLowerCase() === norm) {
+                    next[def.key] = ""
+                    clearedLabel = def.label
+                }
+            }
+        }
+        next[actionKey] = sequence
+        recordingShortcutKey = ""
+        shortcutNoticeText = clearedLabel.length > 0
+            ? ("Reassigned '" + sequence + "' (unassigned from \"" + clearedLabel + "\").")
+            : ""
+        controller.updateShortcutsJson(JSON.stringify(next))
+    }
+
+    onClosed: {
+        recordingShortcutKey = ""
+        shortcutNoticeText = ""
+    }
 
     signal editAccountRequested(var acct)
     signal addAccountRequested()
 
     title: "TenebraeMail Settings"
     modal: true
+    closePolicy: recordingShortcutKey.length > 0
+                 ? Controls.Popup.NoAutoClose
+                 : Controls.Popup.CloseOnEscape
     anchors.centerIn: parent
-    width: Math.min(780, parent ? parent.width - 40 : 780)
-    height: Math.min(660, parent ? parent.height - 40 : 660)
+    width: Math.min(840, parent ? parent.width - 40 : 840)
+    height: Math.min(680, parent ? parent.height - 40 : 680)
 
     property var secCfg: ({})
     property var compCfg: ({})
@@ -32,6 +141,13 @@ Controls.Dialog {
     property string draftReaderBg: "theme"
     property bool draftRunInBackground: false
     property int draftBgSyncMins: 5
+    property bool draftNotificationsEnabled: true
+
+    onAppearanceCfgChanged: {
+        if (appearanceCfg) {
+            draftNotificationsEnabled = appearanceCfg.notifications_enabled !== false
+        }
+    }
 
     function openSettings(initialTab) {
         try { secCfg = JSON.parse(controller.securityJson) } catch (e) { secCfg = {} }
@@ -47,6 +163,7 @@ Controls.Dialog {
         draftReaderBg = appearanceCfg.reader_background || "theme"
         draftRunInBackground = !!appearanceCfg.run_in_background
         draftBgSyncMins = appearanceCfg.background_sync_interval_mins || 5
+        draftNotificationsEnabled = appearanceCfg.notifications_enabled !== false
 
         cacheSizeSpin.value = controller.cacheMaxMb
         if (controller.cacheMaxMb >= 1024 && controller.cacheMaxMb % 1024 === 0) {
@@ -67,9 +184,11 @@ Controls.Dialog {
         autoSaveSpin.value = compCfg.auto_save_interval_secs || 30
         masterPassInput.text = ""
 
-        if (initialTab !== undefined && initialTab >= 0 && initialTab < 5) {
+        if (initialTab !== undefined && initialTab >= 0 && initialTab < 6) {
             tabBar.currentIndex = initialTab
         }
+        recordingShortcutKey = ""
+        shortcutNoticeText = ""
         open()
     }
 
@@ -84,7 +203,8 @@ Controls.Dialog {
             sidebar_visible: draftSidebarVisible,
             reader_background: draftReaderBg,
             run_in_background: draftRunInBackground,
-            background_sync_interval_mins: draftBgSyncMins
+            background_sync_interval_mins: draftBgSyncMins,
+            notifications_enabled: draftNotificationsEnabled
         }))
     }
 
@@ -131,6 +251,7 @@ Controls.Dialog {
             Controls.TabButton { text: "Security & Privacy" }
             Controls.TabButton { text: "Composer" }
             Controls.TabButton { text: "Accounts" }
+            Controls.TabButton { text: "Shortcuts" }
         }
 
         StackLayout {
@@ -907,6 +1028,69 @@ Controls.Dialog {
             ColumnLayout {
                 spacing: Kirigami.Units.smallSpacing
 
+                // Global & bulk desktop notifications card
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: notifHeaderCol.implicitHeight + Kirigami.Units.largeSpacing * 2
+                    radius: 6
+                    color: Kirigami.Theme.alternateBackgroundColor
+                    border.color: Kirigami.Theme.disabledTextColor
+                    border.width: 1
+
+                    ColumnLayout {
+                        id: notifHeaderCol
+                        anchors.fill: parent
+                        anchors.margins: Kirigami.Units.largeSpacing
+                        spacing: Kirigami.Units.smallSpacing
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Kirigami.Units.smallSpacing
+
+                            Controls.CheckBox {
+                                id: globalNotificationsCheck
+                                Layout.fillWidth: true
+                                text: "Enable desktop notifications for new mail"
+                                checked: settingsDlg.draftNotificationsEnabled
+                                onToggled: {
+                                    settingsDlg.draftNotificationsEnabled = checked
+                                    settingsDlg.applyAppearanceNow()
+                                }
+                            }
+
+                            Controls.Button {
+                                text: "Enable All"
+                                icon.name: "notifications"
+                                enabled: settingsDlg.accounts.length > 0 || !settingsDlg.draftNotificationsEnabled
+                                onClicked: {
+                                    settingsDlg.draftNotificationsEnabled = true
+                                    controller.setAllNotificationsEnabled(true)
+                                }
+                            }
+
+                            Controls.Button {
+                                text: "Disable All"
+                                icon.name: "notifications-disabled"
+                                enabled: settingsDlg.accounts.length > 0 || settingsDlg.draftNotificationsEnabled
+                                onClicked: {
+                                    settingsDlg.draftNotificationsEnabled = false
+                                    controller.setAllNotificationsEnabled(false)
+                                }
+                            }
+                        }
+
+                        Controls.Label {
+                            Layout.fillWidth: true
+                            text: settingsDlg.draftNotificationsEnabled
+                                  ? "Toggle notifications globally above or individually per account below."
+                                  : "All desktop notifications are currently muted. Re-enable above or check any account below."
+                            font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
+                            opacity: 0.72
+                            wrapMode: Text.Wrap
+                        }
+                    }
+                }
+
                 RowLayout {
                     Layout.fillWidth: true
                     Controls.Label {
@@ -964,11 +1148,24 @@ Controls.Dialog {
                                           + ((modelData.check_interval_secs && modelData.check_interval_secs > 0)
                                              ? (" · Check every " + Math.max(1, Math.round(modelData.check_interval_secs / 60)) + " min")
                                              : " · Manual check only")
+                                          + (!settingsDlg.draftNotificationsEnabled
+                                             ? " · Notifications muted (all off)"
+                                             : (modelData.notifications_enabled === false ? " · Notifications off" : ""))
                                     font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
                                     opacity: 0.7
                                     elide: Text.ElideRight
                                     Layout.fillWidth: true
                                 }
+                            }
+                            Controls.CheckBox {
+                                text: "Notify"
+                                checked: modelData.notifications_enabled !== false
+                                opacity: settingsDlg.draftNotificationsEnabled ? 1.0 : 0.55
+                                Controls.ToolTip.visible: hovered
+                                Controls.ToolTip.text: settingsDlg.draftNotificationsEnabled
+                                    ? "Enable or disable desktop notifications for this account"
+                                    : "Global notifications are off — check this to re-enable notifications for this account"
+                                onToggled: controller.setAccountNotificationsEnabled(modelData.id, checked)
                             }
                             Controls.Label {
                                 text: "Check (min):"
@@ -1004,6 +1201,137 @@ Controls.Dialog {
                                 text: "Remove"
                                 icon.name: "edit-delete"
                                 onClicked: controller.deleteAccount(modelData.id)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Tab 5: Keyboard Shortcuts
+            ColumnLayout {
+                spacing: Kirigami.Units.smallSpacing
+
+                // Hidden key capture target active while recording a new shortcut
+                Item {
+                    id: shortcutKeyCatcher
+                    width: 0
+                    height: 0
+                    focus: settingsDlg.recordingShortcutKey.length > 0
+                    Keys.onPressed: function(event) {
+                        if (settingsDlg.recordingShortcutKey.length === 0) return
+                        event.accepted = true
+                        if (event.key === Qt.Key_Escape) {
+                            settingsDlg.recordingShortcutKey = ""
+                            return
+                        }
+                        var seq = settingsDlg.keyEventToSequence(event)
+                        if (seq.length > 0) {
+                            settingsDlg.assignShortcut(settingsDlg.recordingShortcutKey, seq)
+                        }
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Controls.Label {
+                        text: "Keyboard Shortcuts"
+                        font.bold: true
+                        Layout.fillWidth: true
+                    }
+                    Controls.Button {
+                        text: "Reset All to Defaults"
+                        icon.name: "edit-undo"
+                        onClicked: {
+                            settingsDlg.recordingShortcutKey = ""
+                            settingsDlg.shortcutNoticeText = ""
+                            controller.resetShortcuts()
+                        }
+                    }
+                }
+
+                Controls.Label {
+                    text: "Click any shortcut button and press the desired key combination to customize it. Press Esc to cancel, or click Clear to disable."
+                    font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
+                    opacity: 0.72
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
+
+                Kirigami.InlineMessage {
+                    Layout.fillWidth: true
+                    type: Kirigami.MessageType.Information
+                    visible: settingsDlg.shortcutNoticeText.length > 0
+                    text: settingsDlg.shortcutNoticeText
+                }
+
+                ListView {
+                    id: shortcutsListView
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    model: settingsDlg.shortcutDefinitions
+                    Controls.ScrollBar.vertical: Controls.ScrollBar {
+                        id: shortcutsScrollBar
+                        policy: Controls.ScrollBar.AsNeeded
+                    }
+
+                    delegate: Controls.ItemDelegate {
+                        required property var modelData
+                        readonly property bool isRecording: settingsDlg.recordingShortcutKey === modelData.key
+                        readonly property string currentSeq: (settingsDlg.shortcutsCfg && settingsDlg.shortcutsCfg[modelData.key])
+                            ? settingsDlg.shortcutsCfg[modelData.key]
+                            : ""
+                        width: Math.max(
+                            200,
+                            shortcutsListView.width - (shortcutsScrollBar.visible
+                                ? Math.max(14, Math.ceil(shortcutsScrollBar.width)) + 2
+                                : 0)
+                        )
+                        hoverEnabled: false
+
+                        contentItem: RowLayout {
+                            spacing: Kirigami.Units.smallSpacing
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 1
+                                Controls.Label {
+                                    text: modelData.label
+                                    font.bold: true
+                                }
+                                Controls.Label {
+                                    text: modelData.desc
+                                    font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
+                                    opacity: 0.7
+                                    elide: Text.ElideRight
+                                    Layout.fillWidth: true
+                                }
+                            }
+
+                            Controls.Button {
+                                text: isRecording
+                                      ? "Press keys… (Esc)"
+                                      : (currentSeq.length > 0 ? currentSeq : "Not set")
+                                highlighted: isRecording
+                                Layout.preferredWidth: 160
+                                font.family: isRecording ? Kirigami.Theme.defaultFont.family : "Monospace"
+                                onClicked: {
+                                    if (isRecording) {
+                                        settingsDlg.recordingShortcutKey = ""
+                                    } else {
+                                        settingsDlg.shortcutNoticeText = ""
+                                        settingsDlg.recordingShortcutKey = modelData.key
+                                        shortcutKeyCatcher.forceActiveFocus()
+                                    }
+                                }
+                            }
+
+                            Controls.ToolButton {
+                                icon.name: "edit-clear"
+                                enabled: currentSeq.length > 0
+                                Controls.ToolTip.visible: hovered
+                                Controls.ToolTip.text: "Clear shortcut"
+                                onClicked: settingsDlg.assignShortcut(modelData.key, "")
                             }
                         }
                     }

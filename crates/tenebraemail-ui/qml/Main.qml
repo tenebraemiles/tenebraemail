@@ -59,10 +59,29 @@ Kirigami.ApplicationWindow {
         sidebar_visible: true,
         reader_background: "theme",
         run_in_background: false,
-        background_sync_interval_mins: 5
+        background_sync_interval_mins: 5,
+        notifications_enabled: true
+    })
+    property var shortcutsCfg: safeParse(mailController.shortcutsJson, {
+        new_message: "Ctrl+N",
+        get_messages: "F5",
+        reply: "Ctrl+R",
+        reply_all: "Ctrl+Shift+R",
+        forward: "Ctrl+L",
+        delete_message: "Delete",
+        toggle_read: "Ctrl+M",
+        toggle_star: "Ctrl+Shift+S",
+        toggle_pin: "Ctrl+Shift+P",
+        focus_search: "Ctrl+F",
+        next_message: "Alt+Down",
+        prev_message: "Alt+Up",
+        toggle_sidebar: "Ctrl+\\",
+        open_settings: "Ctrl+,",
+        quit: "Ctrl+Q"
     })
     property bool compactShowingReader: false
     property bool explicitQuit: false
+    property bool exitWhenQueueDrains: false
     property var collapsedFolders: ({})
 
     property int inboxUnreadCount: {
@@ -92,6 +111,45 @@ Kirigami.ApplicationWindow {
         return ""
     }
 
+    property int currentFolderTotalCount: {
+        for (var i = 0; i < foldersList.length; i++) {
+            if (foldersList[i].id === mailController.selectedFolderId) {
+                return foldersList[i].total_count || 0
+            }
+        }
+        return 0
+    }
+
+    property string emptyTrashTargetAccountId: ""
+    property string emptyTrashTargetAccountName: ""
+    property int emptyTrashTargetCount: 0
+
+    function requestEmptyTrash(accountId) {
+        var acctId = (accountId && accountId.length > 0) ? accountId : mailController.selectedAccountId
+        if (!acctId || acctId.length === 0) return
+        var acctName = "this account"
+        for (var i = 0; i < accountsList.length; i++) {
+            if (accountsList[i].id === acctId) {
+                acctName = (accountsList[i].display_name && accountsList[i].display_name.trim().length > 0)
+                           ? accountsList[i].display_name
+                           : (accountsList[i].email || acctName)
+                break
+            }
+        }
+        var trashCount = 0
+        for (var j = 0; j < foldersList.length; j++) {
+            if (foldersList[j].role === "trash") {
+                trashCount = Math.max(foldersList[j].total_count || 0,
+                    foldersList[j].id === mailController.selectedFolderId ? messagesList.length : 0)
+                break
+            }
+        }
+        root.emptyTrashTargetAccountId = acctId
+        root.emptyTrashTargetAccountName = acctName
+        root.emptyTrashTargetCount = trashCount
+        emptyTrashConfirmDialog.open()
+    }
+
     function showAndFocusMainWindow() {
         if (root.visibility === Window.Minimized) {
             root.showNormal()
@@ -102,7 +160,8 @@ Kirigami.ApplicationWindow {
         root.requestActivate()
     }
 
-    function quitCompletely() {
+    function forceQuitNow() {
+        root.exitWhenQueueDrains = false
         root.explicitQuit = true
         saveStateTimer.stop()
         persistWindowStateNow()
@@ -111,6 +170,15 @@ Kirigami.ApplicationWindow {
         } else {
             Qt.quit()
         }
+    }
+
+    function quitCompletely() {
+        if (mailController.pendingActionCount > 0) {
+            root.showAndFocusMainWindow()
+            pendingActionsExitDialog.open()
+            return
+        }
+        root.forceQuitNow()
     }
 
     // Persisted window & splitter state
@@ -260,6 +328,11 @@ Kirigami.ApplicationWindow {
         if (root.appearanceCfg && root.appearanceCfg.run_in_background && !root.explicitQuit) {
             close.accepted = false
             root.hide()
+            return
+        }
+        if (mailController.pendingActionCount > 0 && !root.explicitQuit) {
+            close.accepted = false
+            pendingActionsExitDialog.open()
         }
     }
 
@@ -309,7 +382,7 @@ Kirigami.ApplicationWindow {
         repeat: true
         interval: 30000
         onTriggered: {
-            if (mailController.isSyncing) return
+            if (mailController.isSyncing || mailController.pendingActionCount > 0) return
             var now = Date.now()
             var map = Object.assign({}, root.accountLastCheckMs)
             for (var i = 0; i < root.accountsList.length; i++) {
@@ -492,20 +565,115 @@ Kirigami.ApplicationWindow {
                 vaultDialog.close()
             }
         }
+        function onPendingActionCountChanged() {
+            if (mailController.pendingActionCount <= 0 && root.exitWhenQueueDrains) {
+                pendingActionsExitDialog.close()
+                root.forceQuitNow()
+            }
+        }
     }
 
+    function isTextInputFocused() {
+        var item = root.activeFocusItem
+        if (!item) return false
+        return (item.selectByMouse !== undefined) || (item.echoMode !== undefined) || (item.cursorPosition !== undefined)
+    }
+
+    function shortcutsActive() {
+        return !mailController.vaultLocked && !settingsDialog.opened && !accountDialog.opened && !aboutDialog.opened && !pendingActionsExitDialog.opened && !emptyTrashConfirmDialog.opened && !composerWindow.visible
+    }
+
+    function activeMessageListPane() {
+        return (mainPage.layoutMode === "compact_two_pane") ? compactListPane : splitListPane
+    }
+
+    function formatShortcutHint(seq) {
+        return (seq && seq.length > 0) ? (" (" + seq + ")") : ""
+    }
+
+    // Customizable Keyboard Shortcuts (Settings -> Shortcuts)
     Shortcut {
-        sequences: [StandardKey.New]
+        enabled: root.shortcutsActive() && (root.shortcutsCfg.new_message || "").length > 0
+        sequence: root.shortcutsCfg.new_message || ""
         onActivated: mailController.prepareCompose("new", mailController.selectedAccountId, "")
     }
-
     Shortcut {
-        sequence: "F5"
+        enabled: root.shortcutsActive() && (root.shortcutsCfg.get_messages || "").length > 0
+        sequence: root.shortcutsCfg.get_messages || ""
         onActivated: mailController.syncCurrentAccount()
     }
-
     Shortcut {
-        sequences: [StandardKey.Quit]
+        enabled: root.shortcutsActive() && (root.shortcutsCfg.reply || "").length > 0 && mailController.selectedMessageId.length > 0
+        sequence: root.shortcutsCfg.reply || ""
+        onActivated: mailController.prepareCompose("reply", mailController.selectedAccountId, mailController.selectedMessageId)
+    }
+    Shortcut {
+        enabled: root.shortcutsActive() && (root.shortcutsCfg.reply_all || "").length > 0 && mailController.selectedMessageId.length > 0
+        sequence: root.shortcutsCfg.reply_all || ""
+        onActivated: mailController.prepareCompose("reply_all", mailController.selectedAccountId, mailController.selectedMessageId)
+    }
+    Shortcut {
+        enabled: root.shortcutsActive() && (root.shortcutsCfg.forward || "").length > 0 && mailController.selectedMessageId.length > 0
+        sequence: root.shortcutsCfg.forward || ""
+        onActivated: mailController.prepareCompose("forward", mailController.selectedAccountId, mailController.selectedMessageId)
+    }
+    Shortcut {
+        enabled: root.shortcutsActive() && !root.isTextInputFocused() && (root.shortcutsCfg.delete_message || "").length > 0 && mailController.selectedMessageId.length > 0
+        sequence: root.shortcutsCfg.delete_message || ""
+        onActivated: mailController.deleteMessage(mailController.selectedMessageId)
+    }
+    Shortcut {
+        enabled: root.shortcutsActive() && (root.shortcutsCfg.toggle_read || "").length > 0 && mailController.selectedMessageId.length > 0
+        sequence: root.shortcutsCfg.toggle_read || ""
+        onActivated: mailController.toggleRead(mailController.selectedMessageId)
+    }
+    Shortcut {
+        enabled: root.shortcutsActive() && (root.shortcutsCfg.toggle_star || "").length > 0 && mailController.selectedMessageId.length > 0
+        sequence: root.shortcutsCfg.toggle_star || ""
+        onActivated: mailController.toggleStarred(mailController.selectedMessageId)
+    }
+    Shortcut {
+        enabled: root.shortcutsActive() && (root.shortcutsCfg.toggle_pin || "").length > 0 && mailController.selectedMessageId.length > 0
+        sequence: root.shortcutsCfg.toggle_pin || ""
+        onActivated: mailController.togglePinned(mailController.selectedMessageId)
+    }
+    Shortcut {
+        enabled: root.shortcutsActive() && (root.shortcutsCfg.focus_search || "").length > 0
+        sequence: root.shortcutsCfg.focus_search || ""
+        onActivated: {
+            if (mainPage.layoutMode === "compact_two_pane") {
+                root.compactShowingReader = false
+            }
+            root.activeMessageListPane().focusSearchField()
+        }
+    }
+    Shortcut {
+        enabled: root.shortcutsActive() && !root.isTextInputFocused() && (root.shortcutsCfg.next_message || "").length > 0
+        sequence: root.shortcutsCfg.next_message || ""
+        onActivated: root.activeMessageListPane().selectRelativeMessage(1)
+    }
+    Shortcut {
+        enabled: root.shortcutsActive() && !root.isTextInputFocused() && (root.shortcutsCfg.prev_message || "").length > 0
+        sequence: root.shortcutsCfg.prev_message || ""
+        onActivated: root.activeMessageListPane().selectRelativeMessage(-1)
+    }
+    Shortcut {
+        enabled: root.shortcutsActive() && (root.shortcutsCfg.toggle_sidebar || "").length > 0
+        sequence: root.shortcutsCfg.toggle_sidebar || ""
+        onActivated: {
+            root.savedSidebarOpen = !sidebarDrawer.drawerOpen
+            sidebarDrawer.drawerOpen = root.savedSidebarOpen
+            root.scheduleStateSave()
+        }
+    }
+    Shortcut {
+        enabled: root.shortcutsActive() && (root.shortcutsCfg.open_settings || "").length > 0
+        sequence: root.shortcutsCfg.open_settings || ""
+        onActivated: settingsDialog.openSettings(0)
+    }
+    Shortcut {
+        enabled: !settingsDialog.opened && (root.shortcutsCfg.quit || "").length > 0
+        sequence: root.shortcutsCfg.quit || ""
         onActivated: root.quitCompletely()
     }
 
@@ -598,6 +766,7 @@ Kirigami.ApplicationWindow {
 
                 RowLayout {
                     Layout.fillWidth: true
+                    spacing: Kirigami.Units.smallSpacing
                     Image {
                         source: "qrc:/icons/tenebraemail.svg"
                         sourceSize.width: 64
@@ -611,37 +780,47 @@ Kirigami.ApplicationWindow {
                     Kirigami.Heading {
                         text: "TenebraeMail"
                         level: 3
+                        elide: Text.ElideRight
                         Layout.fillWidth: true
+                        Layout.leftMargin: 2
                     }
                     Controls.ToolButton {
-                        icon.name: "view-split-left-right"
-                        Controls.ToolTip.text: "Switch Layout & Theme"
+                        icon.name: "application-menu"
+                        Controls.ToolTip.text: "Menu"
                         Controls.ToolTip.visible: hovered
-                        onClicked: quickViewMenu.open()
+                        onClicked: mainAppMenu.open()
 
                         Controls.Menu {
-                            id: quickViewMenu
-                            Controls.MenuItem {
-                                text: "Layout: Classic 3-Column"
-                                checkable: true
-                                checked: root.appearanceCfg.layout_mode === "classic_three_column"
-                                onTriggered: mailController.applyLayoutMode("classic_three_column")
-                            }
-                            Controls.MenuItem {
-                                text: "Layout: Horizontal Split (Top/Bottom)"
-                                checkable: true
-                                checked: root.appearanceCfg.layout_mode === "horizontal_split"
-                                onTriggered: mailController.applyLayoutMode("horizontal_split")
-                            }
-                            Controls.MenuItem {
-                                text: "Layout: Compact Two-Pane"
-                                checkable: true
-                                checked: root.appearanceCfg.layout_mode === "compact_two_pane"
-                                onTriggered: mailController.applyLayoutMode("compact_two_pane")
-                            }
-                            Controls.MenuSeparator {}
+                            id: mainAppMenu
+
                             Controls.Menu {
-                                title: "Quick Theme"
+                                title: "Layout"
+                                icon.name: "view-split-left-right"
+
+                                Controls.MenuItem {
+                                    text: "Classic 3-Column"
+                                    checkable: true
+                                    checked: root.appearanceCfg.layout_mode === "classic_three_column"
+                                    onTriggered: mailController.applyLayoutMode("classic_three_column")
+                                }
+                                Controls.MenuItem {
+                                    text: "Horizontal Split (Top / Bottom)"
+                                    checkable: true
+                                    checked: root.appearanceCfg.layout_mode === "horizontal_split"
+                                    onTriggered: mailController.applyLayoutMode("horizontal_split")
+                                }
+                                Controls.MenuItem {
+                                    text: "Compact (Two-Pane)"
+                                    checkable: true
+                                    checked: root.appearanceCfg.layout_mode === "compact_two_pane"
+                                    onTriggered: mailController.applyLayoutMode("compact_two_pane")
+                                }
+                            }
+
+                            Controls.Menu {
+                                title: "Theme"
+                                icon.name: "preferences-desktop-theme"
+
                                 Repeater {
                                     model: root.themesList.slice(0, 10)
                                     delegate: Controls.MenuItem {
@@ -652,25 +831,50 @@ Kirigami.ApplicationWindow {
                                         onTriggered: mailController.applyTheme(modelData.id)
                                     }
                                 }
+                                Controls.MenuSeparator {}
+                                Controls.MenuItem {
+                                    text: "All Themes & Layout Options…"
+                                    icon.name: "preferences-desktop-theme"
+                                    onTriggered: settingsDialog.openSettings(0)
+                                }
                             }
+
                             Controls.MenuSeparator {}
+
                             Controls.MenuItem {
-                                text: "All Themes & Layout Options…"
-                                icon.name: "preferences-desktop-theme"
+                                text: "Settings…" + root.formatShortcutHint(root.shortcutsCfg.open_settings)
+                                icon.name: "configure"
                                 onTriggered: settingsDialog.openSettings(0)
                             }
                             Controls.MenuItem {
-                                text: "Quit TenebraeMail"
+                                text: "Keyboard Shortcuts…"
+                                icon.name: "configure-shortcuts"
+                                onTriggered: settingsDialog.openSettings(5)
+                            }
+                            Controls.MenuItem {
+                                text: "Manage Accounts…"
+                                icon.name: "user-identity"
+                                onTriggered: settingsDialog.openSettings(4)
+                            }
+                            Controls.MenuItem {
+                                text: "Encrypted Cache…"
+                                icon.name: "drive-harddisk"
+                                onTriggered: settingsDialog.openSettings(1)
+                            }
+
+                            Controls.MenuSeparator {}
+
+                            Controls.MenuItem {
+                                text: "About TenebraeMail"
+                                icon.name: "help-about"
+                                onTriggered: aboutDialog.openAbout()
+                            }
+                            Controls.MenuItem {
+                                text: "Quit TenebraeMail" + root.formatShortcutHint(root.shortcutsCfg.quit)
                                 icon.name: "application-exit"
                                 onTriggered: root.quitCompletely()
                             }
                         }
-                    }
-                    Controls.ToolButton {
-                        icon.name: "configure"
-                        Controls.ToolTip.text: "Settings, Themes & Encrypted Cache"
-                        Controls.ToolTip.visible: hovered
-                        onClicked: settingsDialog.openSettings(0)
                     }
                 }
 
@@ -683,7 +887,7 @@ Kirigami.ApplicationWindow {
                         icon.name: "mail-receive"
                         enabled: !mailController.isSyncing
                         Layout.fillWidth: true
-                        Controls.ToolTip.text: "Check for new messages (F5)"
+                        Controls.ToolTip.text: "Check for new messages" + root.formatShortcutHint(root.shortcutsCfg.get_messages)
                         Controls.ToolTip.visible: hovered
                         onClicked: {
                             var map = Object.assign({}, root.accountLastCheckMs)
@@ -694,13 +898,42 @@ Kirigami.ApplicationWindow {
                     }
 
                     Controls.Button {
+                        id: newMessageBtn
                         text: "New Message"
                         icon.name: "mail-message-new"
                         highlighted: true
                         Layout.fillWidth: true
-                        Controls.ToolTip.text: "Compose a new email (Ctrl+N)"
+                        Controls.ToolTip.text: (root.accountsList.length > 1
+                            ? "Choose account & compose a new email"
+                            : "Compose a new email") + root.formatShortcutHint(root.shortcutsCfg.new_message)
                         Controls.ToolTip.visible: hovered
-                        onClicked: mailController.prepareCompose("new", mailController.selectedAccountId, "")
+                        onClicked: {
+                            if (root.accountsList.length > 1) {
+                                newMessageAccountMenu.open()
+                            } else {
+                                mailController.prepareCompose("new", mailController.selectedAccountId, "")
+                            }
+                        }
+
+                        Controls.Menu {
+                            id: newMessageAccountMenu
+                            y: newMessageBtn.height
+
+                            Repeater {
+                                model: root.accountsList
+                                delegate: Controls.MenuItem {
+                                    required property var modelData
+                                    readonly property int aliasCount: (modelData.aliases && modelData.aliases.length) ? modelData.aliases.length : 0
+                                    text: {
+                                        var dn = (modelData.display_name || "").trim()
+                                        var base = dn.length > 0 ? (dn + " <" + modelData.email + ">") : modelData.email
+                                        return aliasCount > 0 ? (base + "  (+" + aliasCount + (aliasCount === 1 ? " alias)" : " aliases)")) : base
+                                    }
+                                    icon.name: modelData.id === mailController.selectedAccountId ? "mail-message-new" : "user-identity"
+                                    onTriggered: mailController.prepareCompose("new", modelData.id, "")
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -797,6 +1030,7 @@ Kirigami.ApplicationWindow {
                     Repeater {
                         model: root.systemFoldersList
                         delegate: Controls.ItemDelegate {
+                            id: sysFolderItem
                             required property var modelData
                             Layout.fillWidth: true
                             highlighted: modelData.id === mailController.selectedFolderId
@@ -806,6 +1040,24 @@ Kirigami.ApplicationWindow {
                             onClicked: {
                                 root.compactShowingReader = false
                                 mailController.selectFolder(modelData.id)
+                            }
+
+                            TapHandler {
+                                acceptedButtons: Qt.RightButton
+                                onTapped: {
+                                    if (sysFolderItem.modelData.role === "trash") {
+                                        trashFolderMenu.popup()
+                                    }
+                                }
+                            }
+
+                            Controls.Menu {
+                                id: trashFolderMenu
+                                Controls.MenuItem {
+                                    text: "Empty Trash…"
+                                    icon.name: "trash-empty"
+                                    onTriggered: root.requestEmptyTrash(mailController.selectedAccountId)
+                                }
                             }
 
                             contentItem: RowLayout {
@@ -820,6 +1072,16 @@ Kirigami.ApplicationWindow {
                                     font.bold: modelData.unread_count > 0
                                     elide: Text.ElideRight
                                     Layout.fillWidth: true
+                                }
+                                Controls.ToolButton {
+                                    visible: modelData.role === "trash"
+                                             && (sysFolderItem.hovered || sysFolderItem.highlighted || modelData.total_count > 0)
+                                    icon.name: "trash-empty"
+                                    implicitWidth: 24
+                                    implicitHeight: 24
+                                    Controls.ToolTip.text: "Empty Trash…"
+                                    Controls.ToolTip.visible: hovered
+                                    onClicked: root.requestEmptyTrash(mailController.selectedAccountId)
                                 }
                                 Rectangle {
                                     visible: modelData.unread_count > 0
@@ -997,6 +1259,57 @@ Kirigami.ApplicationWindow {
 
             Kirigami.Separator { Layout.fillWidth: true }
 
+            // Live Pending Mail Actions Queue Indicator
+            Rectangle {
+                visible: mailController.pendingActionCount > 0
+                Layout.fillWidth: true
+                Layout.leftMargin: Kirigami.Units.smallSpacing * 2
+                Layout.rightMargin: Kirigami.Units.smallSpacing * 2
+                Layout.topMargin: Kirigami.Units.smallSpacing
+                implicitHeight: pendingQueueRow.implicitHeight + 12
+                radius: 6
+                color: Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.14)
+                border.color: Kirigami.Theme.highlightColor
+                border.width: 1
+
+                RowLayout {
+                    id: pendingQueueRow
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    spacing: 6
+
+                    Controls.BusyIndicator {
+                        running: mailController.pendingActionCount > 0
+                        Layout.preferredWidth: 16
+                        Layout.preferredHeight: 16
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 1
+
+                        Controls.Label {
+                            Layout.fillWidth: true
+                            text: mailController.pendingActionCount === 1
+                                  ? "Committing 1 action…"
+                                  : ("Committing " + mailController.pendingActionCount + " actions…")
+                            font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
+                            font.bold: true
+                            elide: Text.ElideRight
+                        }
+
+                        Controls.Label {
+                            Layout.fillWidth: true
+                            visible: mailController.pendingActionSummary.length > 0
+                            text: mailController.pendingActionSummary
+                            font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
+                            opacity: 0.8
+                            elide: Text.ElideRight
+                        }
+                    }
+                }
+            }
+
             // Encrypted Local Cache Status Widget
             ColumnLayout {
                 Layout.fillWidth: true
@@ -1099,9 +1412,11 @@ Kirigami.ApplicationWindow {
                 sidebarOpen: sidebarDrawer.drawerOpen
                 currentAccountEmail: root.currentAccountEmail
                 currentFolderRole: root.currentFolderRole
+                currentFolderTotalCount: root.currentFolderTotalCount
                 colCorrespWidth: root.savedTableCorrespWidth
                 colDateWidth: root.savedTableDateWidth
                 colSizeWidth: root.savedTableSizeWidth
+                onEmptyTrashRequested: root.requestEmptyTrash(mailController.selectedAccountId)
                 onColumnWidthsChanged: function(correspW, dateW, sizeW) {
                     root.savedTableCorrespWidth = correspW
                     root.savedTableDateWidth = dateW
@@ -1147,6 +1462,7 @@ Kirigami.ApplicationWindow {
             visible: mainPage.layoutMode === "compact_two_pane"
 
             MessageListPane {
+                id: compactListPane
                 anchors.fill: parent
                 visible: !root.compactShowingReader
                 controller: mailController
@@ -1156,9 +1472,11 @@ Kirigami.ApplicationWindow {
                 sidebarOpen: sidebarDrawer.drawerOpen
                 currentAccountEmail: root.currentAccountEmail
                 currentFolderRole: root.currentFolderRole
+                currentFolderTotalCount: root.currentFolderTotalCount
                 colCorrespWidth: root.savedTableCorrespWidth
                 colDateWidth: root.savedTableDateWidth
                 colSizeWidth: root.savedTableSizeWidth
+                onEmptyTrashRequested: root.requestEmptyTrash(mailController.selectedAccountId)
                 onColumnWidthsChanged: function(correspW, dateW, sizeW) {
                     root.savedTableCorrespWidth = correspW
                     root.savedTableDateWidth = dateW
@@ -1214,6 +1532,7 @@ Kirigami.ApplicationWindow {
         accounts: root.accountsList
         themes: root.themesList
         appearanceCfg: root.appearanceCfg
+        shortcutsCfg: root.shortcutsCfg
         onEditAccountRequested: function(acct) {
             settingsDialog.close()
             accountDialog.openEdit(acct)
@@ -1227,5 +1546,201 @@ Kirigami.ApplicationWindow {
     VaultUnlockDialog {
         id: vaultDialog
         controller: mailController
+    }
+
+    AboutDialog {
+        id: aboutDialog
+        controller: mailController
+    }
+
+    Controls.Dialog {
+        id: emptyTrashConfirmDialog
+        title: "Empty Trash?"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(460, parent ? parent.width - 40 : 460)
+        closePolicy: Controls.Popup.CloseOnEscape
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: Kirigami.Units.largeSpacing
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.largeSpacing
+
+                Kirigami.Icon {
+                    source: "dialog-warning"
+                    Layout.preferredWidth: Kirigami.Units.iconSizes.medium
+                    Layout.preferredHeight: Kirigami.Units.iconSizes.medium
+                    Layout.alignment: Qt.AlignTop
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Kirigami.Units.smallSpacing
+
+                    Controls.Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        font.bold: true
+                        text: root.emptyTrashTargetCount > 0
+                              ? ("Permanently delete all " + root.emptyTrashTargetCount + (root.emptyTrashTargetCount === 1 ? " message" : " messages") + " in Trash for " + root.emptyTrashTargetAccountName + "?")
+                              : ("Permanently delete all messages in Trash for " + root.emptyTrashTargetAccountName + "?")
+                    }
+
+                    Controls.Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        opacity: 0.8
+                        text: "This will permanently remove every message in the Trash folder on the server and from your local cache. This action cannot be undone."
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+
+                Item { Layout.fillWidth: true }
+
+                Controls.Button {
+                    text: "Cancel"
+                    icon.name: "dialog-cancel"
+                    onClicked: emptyTrashConfirmDialog.close()
+                }
+
+                Controls.Button {
+                    text: "Empty Trash"
+                    icon.name: "trash-empty"
+                    highlighted: true
+                    onClicked: {
+                        emptyTrashConfirmDialog.close()
+                        mailController.emptyTrash(root.emptyTrashTargetAccountId)
+                    }
+                }
+            }
+        }
+    }
+
+    Controls.Dialog {
+        id: pendingActionsExitDialog
+        title: "Pending Mail Actions"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(500, parent ? parent.width - 40 : 500)
+        closePolicy: Controls.Popup.CloseOnEscape
+
+        onClosed: {
+            if (mailController.pendingActionCount > 0) {
+                root.exitWhenQueueDrains = false
+            }
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: Kirigami.Units.largeSpacing
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.largeSpacing
+
+                Kirigami.Icon {
+                    source: mailController.pendingActionCount > 0 ? "dialog-warning" : "dialog-ok-apply"
+                    Layout.preferredWidth: Kirigami.Units.iconSizes.medium
+                    Layout.preferredHeight: Kirigami.Units.iconSizes.medium
+                    Layout.alignment: Qt.AlignTop
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Kirigami.Units.smallSpacing
+
+                    Controls.Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        font.bold: true
+                        text: mailController.pendingActionCount > 0
+                              ? (mailController.pendingActionCount === 1
+                                 ? "1 mail action is still being committed to the server."
+                                 : (mailController.pendingActionCount + " mail actions are still being committed to the server."))
+                              : "All pending mail actions have finished!"
+                    }
+
+                    Controls.Label {
+                        Layout.fillWidth: true
+                        visible: mailController.pendingActionCount > 0 && mailController.pendingActionSummary.length > 0
+                        wrapMode: Text.Wrap
+                        opacity: 0.85
+                        text: "Currently running: " + mailController.pendingActionSummary
+                    }
+
+                    Controls.Label {
+                        Layout.fillWidth: true
+                        visible: mailController.pendingActionCount > 0
+                        wrapMode: Text.Wrap
+                        opacity: 0.78
+                        text: root.exitWhenQueueDrains
+                              ? "Waiting for remaining actions to finish — TenebraeMail will exit automatically once done."
+                              : "If you exit now, unfinished actions in the queue will be cleared and will not be applied on the server."
+                    }
+
+                    Controls.ProgressBar {
+                        Layout.fillWidth: true
+                        visible: mailController.pendingActionCount > 0
+                        indeterminate: true
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+
+                Controls.Button {
+                    visible: mailController.pendingActionCount > 0
+                    text: "Discard Queue & Exit"
+                    icon.name: "application-exit"
+                    onClicked: {
+                        mailController.clearActionQueue()
+                        pendingActionsExitDialog.close()
+                        root.forceQuitNow()
+                    }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Controls.Button {
+                    text: "Keep Open"
+                    icon.name: "dialog-cancel"
+                    onClicked: {
+                        root.exitWhenQueueDrains = false
+                        pendingActionsExitDialog.close()
+                    }
+                }
+
+                Controls.Button {
+                    visible: mailController.pendingActionCount > 0
+                    text: root.exitWhenQueueDrains ? "Waiting…" : "Wait & Exit When Done"
+                    icon.name: "dialog-ok-apply"
+                    highlighted: true
+                    enabled: !root.exitWhenQueueDrains
+                    onClicked: {
+                        root.exitWhenQueueDrains = true
+                    }
+                }
+
+                Controls.Button {
+                    visible: mailController.pendingActionCount <= 0
+                    text: "Exit Now"
+                    icon.name: "application-exit"
+                    highlighted: true
+                    onClicked: {
+                        pendingActionsExitDialog.close()
+                        root.forceQuitNow()
+                    }
+                }
+            }
+        }
     }
 }

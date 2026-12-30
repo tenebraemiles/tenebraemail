@@ -32,7 +32,67 @@ Kirigami.ApplicationWindow {
 
     property string draftId: ""
     property string selectedAccountId: ""
+    property string selectedFromEmail: ""
+    property string selectedFromName: ""
     property bool showCcBcc: false
+
+    property var activeAccountObj: {
+        for (var i = 0; i < accounts.length; i++) {
+            if (accounts[i].id === selectedAccountId) return accounts[i]
+        }
+        return accounts.length > 0 ? accounts[0] : null
+    }
+
+    property var activeIdentities: {
+        var acct = activeAccountObj
+        if (!acct) return []
+        var list = []
+        var primaryName = (acct.display_name || "").trim()
+        var primaryLabel = primaryName.length > 0
+            ? (primaryName + " <" + acct.email + ">")
+            : acct.email
+        list.push({
+            email: acct.email,
+            name: primaryName,
+            label: primaryLabel,
+            isAlias: false
+        })
+        if (acct.aliases && acct.aliases.length > 0) {
+            for (var i = 0; i < acct.aliases.length; i++) {
+                var al = acct.aliases[i]
+                if (!al || !al.email) continue
+                var alName = (al.display_name && al.display_name.trim().length > 0)
+                    ? al.display_name.trim()
+                    : primaryName
+                var alLabel = (alName.length > 0 ? (alName + " <" + al.email + ">") : al.email) + " (Alias)"
+                list.push({
+                    email: al.email,
+                    name: alName,
+                    label: alLabel,
+                    isAlias: true
+                })
+            }
+        }
+        return list
+    }
+
+    function accountLabel(acct) {
+        if (!acct) return ""
+        var dn = (acct.display_name || "").trim()
+        return dn.length > 0 ? (dn + " <" + acct.email + ">") : (acct.email || "")
+    }
+
+    function selectAccountAndDefaultIdentity(accountId) {
+        selectedAccountId = accountId
+        var acct = activeAccountObj
+        if (acct) {
+            selectedFromEmail = acct.email || ""
+            selectedFromName = (acct.display_name || "").trim()
+        } else {
+            selectedFromEmail = ""
+            selectedFromName = ""
+        }
+    }
     property bool showReplyTo: false
     property bool isHtmlMode: true
     property string priorityLevel: "normal"
@@ -47,6 +107,16 @@ Kirigami.ApplicationWindow {
     function openDraft(draft) {
         draftId = draft.id || ""
         selectedAccountId = draft.account_id || (accounts.length > 0 ? accounts[0].id : "")
+        if (draft.from && draft.from.address && draft.from.address.length > 0) {
+            selectedFromEmail = draft.from.address
+            selectedFromName = (draft.from.name || "").trim()
+        } else if (activeAccountObj) {
+            selectedFromEmail = activeAccountObj.email || ""
+            selectedFromName = (activeAccountObj.display_name || "").trim()
+        } else {
+            selectedFromEmail = ""
+            selectedFromName = ""
+        }
         toField.text = (draft.to && draft.to.length > 0) ? draft.to.join(", ") : ""
         ccField.text = (draft.cc && draft.cc.length > 0) ? draft.cc.join(", ") : ""
         bccField.text = (draft.bcc && draft.bcc.length > 0) ? draft.bcc.join(", ") : ""
@@ -87,6 +157,8 @@ Kirigami.ApplicationWindow {
         return JSON.stringify({
             id: draftId,
             account_id: selectedAccountId,
+            from_email: selectedFromEmail,
+            from_name: selectedFromName,
             to: toField.text,
             cc: ccField.text,
             bcc: bccField.text,
@@ -423,21 +495,65 @@ Kirigami.ApplicationWindow {
                 rowSpacing: Kirigami.Units.smallSpacing
 
                 Controls.Label { text: "From:"; font.bold: true }
-                Controls.ComboBox {
-                    id: fromCombo
+                RowLayout {
                     Layout.fillWidth: true
                     Layout.columnSpan: 2
-                    model: composer.accounts
-                    textRole: "email"
-                    currentIndex: {
-                        for (var i = 0; i < composer.accounts.length; i++) {
-                            if (composer.accounts[i].id === composer.selectedAccountId) return i
+                    spacing: Kirigami.Units.smallSpacing
+
+                    Controls.ComboBox {
+                        id: fromCombo
+                        Layout.fillWidth: true
+                        model: {
+                            var out = []
+                            for (var i = 0; i < composer.accounts.length; i++) {
+                                var a = composer.accounts[i]
+                                out.push({
+                                    id: a.id,
+                                    label: composer.accountLabel(a)
+                                })
+                            }
+                            return out
                         }
-                        return 0
+                        textRole: "label"
+                        currentIndex: {
+                            for (var i = 0; i < model.length; i++) {
+                                if (model[i].id === composer.selectedAccountId) return i
+                            }
+                            return 0
+                        }
+                        onActivated: function(idx) {
+                            if (idx >= 0 && idx < model.length) {
+                                composer.selectAccountAndDefaultIdentity(model[idx].id)
+                                composer.dirty = true
+                            }
+                        }
                     }
-                    onActivated: function(idx) {
-                        if (idx >= 0 && idx < composer.accounts.length) {
-                            composer.selectedAccountId = composer.accounts[idx].id
+
+                    Controls.Label {
+                        visible: composer.activeIdentities.length > 1
+                        text: "Alias:"
+                        font.bold: true
+                    }
+
+                    Controls.ComboBox {
+                        id: aliasCombo
+                        visible: composer.activeIdentities.length > 1
+                        Layout.fillWidth: true
+                        model: composer.activeIdentities
+                        textRole: "label"
+                        currentIndex: {
+                            var cur = (composer.selectedFromEmail || "").toLowerCase()
+                            for (var i = 0; i < model.length; i++) {
+                                if ((model[i].email || "").toLowerCase() === cur) return i
+                            }
+                            return 0
+                        }
+                        onActivated: function(idx) {
+                            if (idx >= 0 && idx < model.length) {
+                                composer.selectedFromEmail = model[idx].email
+                                composer.selectedFromName = model[idx].name
+                                composer.dirty = true
+                            }
                         }
                     }
                 }

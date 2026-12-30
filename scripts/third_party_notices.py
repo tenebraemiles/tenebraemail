@@ -100,14 +100,28 @@ def main():
 
     text = f"""# Third-party notices
 
-TenebraeMail is built on the work of many open-source projects. This file lists every Rust crate
-it uses, generated from Cargo's metadata by `scripts/third_party_notices.py` (re-run it after
-changing dependencies). Qt 6 and KDE Frameworks 6 are used as system libraries (or bundled per
-platform package).
+TenebraeMail is built on the work of many open-source projects. This file lists the system/UI
+frameworks and every Rust crate it uses, generated from Cargo's metadata by
+`scripts/third_party_notices.py` (re-run it after changing dependencies).
 
 Their copyright notices and license texts are reproduced in the **License texts** section below.
 A license given as "A OR B" lets you choose either. TenebraeMail itself is licensed under
-GPL-3.0-or-later (see `LICENSE`), which is compatible with all of these licenses.
+**GPL-3.0-or-later** (see `LICENSE`), which is compatible with every framework and crate listed
+below (including permissive licenses such as MIT, Apache-2.0, BSD, ISC, Zlib, 0BSD, Unicode-3.0,
+CDLA-Permissive-2.0, Public Domain, as well as weak-copyleft licenses MPL-2.0, LGPL-2.0+,
+LGPL-2.1+, and LGPL-3.0).
+
+## System & UI Frameworks
+
+Dynamically linked as system libraries on Linux or bundled per platform package on Windows:
+
+| Project | Copyright / Maintainer | License | Source |
+| --- | --- | --- | --- |
+| Qt 6 (QtCore, QtGui, QtWidgets, QtQml, QtQuick, QtQuickControls2, QtSvg, QtWebEngineQuick) | The Qt Company Ltd. and contributors | LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only | <https://www.qt.io/> |
+| KDE Frameworks 6 (Kirigami, KCoreAddons, KI18n, KIconThemes, KNotifications, KStatusNotifierItem, qqc2-desktop-style) | KDE Community | LGPL-2.0-or-later / LGPL-2.1-or-later / LGPL-3.0-or-later | <https://invent.kde.org/frameworks> |
+| Breeze Icons | KDE Community | LGPL-3.0-or-later | <https://invent.kde.org/frameworks/breeze-icons> |
+| CXX-Qt | Klarälvdalens Datakonsult AB (KDAB) | MIT OR Apache-2.0 | <https://github.com/KDAB/cxx-qt> |
+| SQLite (bundled via `libsqlite3-sys` / `rusqlite`) | SQLite Consortium / D. Richard Hipp | Public Domain (blessing) | <https://www.sqlite.org/> |
 
 ## Compiled into TenebraeMail ({len(shipped)} crates)
 

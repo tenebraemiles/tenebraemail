@@ -132,6 +132,20 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// An additional sending identity / alias belonging to a mail account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountAlias {
+    pub email: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    #[serde(default)]
+    pub signature_plain: Option<String>,
+    #[serde(default)]
+    pub jmap_identity_id: Option<String>,
+}
+
 /// Mail account configuration (NOTE: secrets/passwords are NEVER stored here).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountConfig {
@@ -182,6 +196,12 @@ pub struct AccountConfig {
     pub sync_sent_folder: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Show desktop notifications when this account receives new mail.
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
+    /// Additional sender identities / aliases (auto-discovered via JMAP `Identity/get` or configured manually).
+    #[serde(default)]
+    pub aliases: Vec<AccountAlias>,
 }
 
 impl AccountConfig {
@@ -353,6 +373,9 @@ pub struct AppearanceConfig {
     /// Background periodic mail check interval in minutes (when `run_in_background` is true).
     #[serde(default = "default_bg_sync_mins")]
     pub background_sync_interval_mins: u64,
+    /// Global master toggle for desktop new-mail notifications across all accounts.
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
 }
 
 impl Default for AppearanceConfig {
@@ -368,6 +391,7 @@ impl Default for AppearanceConfig {
             reader_background: ReaderBackground::Theme,
             run_in_background: false,
             background_sync_interval_mins: default_bg_sync_mins(),
+            notifications_enabled: true,
         }
     }
 }
@@ -451,6 +475,85 @@ impl WindowStateConfig {
     }
 }
 
+/// Customizable keyboard shortcuts persisted in `config.toml` under `[shortcuts]`.
+/// An empty string disables a shortcut.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutsConfig {
+    #[serde(default = "default_sc_new_message")]
+    pub new_message: String,
+    #[serde(default = "default_sc_get_messages")]
+    pub get_messages: String,
+    #[serde(default = "default_sc_reply")]
+    pub reply: String,
+    #[serde(default = "default_sc_reply_all")]
+    pub reply_all: String,
+    #[serde(default = "default_sc_forward")]
+    pub forward: String,
+    #[serde(default = "default_sc_delete_message")]
+    pub delete_message: String,
+    #[serde(default = "default_sc_toggle_read")]
+    pub toggle_read: String,
+    #[serde(default = "default_sc_toggle_star")]
+    pub toggle_star: String,
+    #[serde(default = "default_sc_toggle_pin")]
+    pub toggle_pin: String,
+    #[serde(default = "default_sc_focus_search")]
+    pub focus_search: String,
+    #[serde(default = "default_sc_next_message")]
+    pub next_message: String,
+    #[serde(default = "default_sc_prev_message")]
+    pub prev_message: String,
+    #[serde(default = "default_sc_toggle_sidebar")]
+    pub toggle_sidebar: String,
+    #[serde(default = "default_sc_open_settings")]
+    pub open_settings: String,
+    #[serde(default = "default_sc_quit")]
+    pub quit: String,
+}
+
+impl Default for ShortcutsConfig {
+    fn default() -> Self {
+        Self {
+            new_message: default_sc_new_message(),
+            get_messages: default_sc_get_messages(),
+            reply: default_sc_reply(),
+            reply_all: default_sc_reply_all(),
+            forward: default_sc_forward(),
+            delete_message: default_sc_delete_message(),
+            toggle_read: default_sc_toggle_read(),
+            toggle_star: default_sc_toggle_star(),
+            toggle_pin: default_sc_toggle_pin(),
+            focus_search: default_sc_focus_search(),
+            next_message: default_sc_next_message(),
+            prev_message: default_sc_prev_message(),
+            toggle_sidebar: default_sc_toggle_sidebar(),
+            open_settings: default_sc_open_settings(),
+            quit: default_sc_quit(),
+        }
+    }
+}
+
+impl ShortcutsConfig {
+    pub fn normalized(mut self) -> Self {
+        self.new_message = self.new_message.trim().to_string();
+        self.get_messages = self.get_messages.trim().to_string();
+        self.reply = self.reply.trim().to_string();
+        self.reply_all = self.reply_all.trim().to_string();
+        self.forward = self.forward.trim().to_string();
+        self.delete_message = self.delete_message.trim().to_string();
+        self.toggle_read = self.toggle_read.trim().to_string();
+        self.toggle_star = self.toggle_star.trim().to_string();
+        self.toggle_pin = self.toggle_pin.trim().to_string();
+        self.focus_search = self.focus_search.trim().to_string();
+        self.next_message = self.next_message.trim().to_string();
+        self.prev_message = self.prev_message.trim().to_string();
+        self.toggle_sidebar = self.toggle_sidebar.trim().to_string();
+        self.open_settings = self.open_settings.trim().to_string();
+        self.quit = self.quit.trim().to_string();
+        self
+    }
+}
+
 /// Root configuration serialized to `$HOME/.config/tenebraemail/config.toml`
 /// or `%APPDATA%\tenebraemail\config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -469,6 +572,8 @@ pub struct AppConfig {
     pub appearance: AppearanceConfig,
     #[serde(default)]
     pub window_state: WindowStateConfig,
+    #[serde(default)]
+    pub shortcuts: ShortcutsConfig,
 }
 
 impl Default for AppConfig {
@@ -481,6 +586,7 @@ impl Default for AppConfig {
             composer: ComposerConfig::default(),
             appearance: AppearanceConfig::default(),
             window_state: WindowStateConfig::default(),
+            shortcuts: ShortcutsConfig::default(),
         }
     }
 }
@@ -575,6 +681,51 @@ fn default_table_size_width() -> i32 {
 }
 fn default_bg_sync_mins() -> u64 {
     5
+}
+fn default_sc_new_message() -> String {
+    "Ctrl+N".to_string()
+}
+fn default_sc_get_messages() -> String {
+    "F5".to_string()
+}
+fn default_sc_reply() -> String {
+    "Ctrl+R".to_string()
+}
+fn default_sc_reply_all() -> String {
+    "Ctrl+Shift+R".to_string()
+}
+fn default_sc_forward() -> String {
+    "Ctrl+L".to_string()
+}
+fn default_sc_delete_message() -> String {
+    "Delete".to_string()
+}
+fn default_sc_toggle_read() -> String {
+    "Ctrl+M".to_string()
+}
+fn default_sc_toggle_star() -> String {
+    "Ctrl+Shift+S".to_string()
+}
+fn default_sc_toggle_pin() -> String {
+    "Ctrl+Shift+P".to_string()
+}
+fn default_sc_focus_search() -> String {
+    "Ctrl+F".to_string()
+}
+fn default_sc_next_message() -> String {
+    "Alt+Down".to_string()
+}
+fn default_sc_prev_message() -> String {
+    "Alt+Up".to_string()
+}
+fn default_sc_toggle_sidebar() -> String {
+    "Ctrl+\\".to_string()
+}
+fn default_sc_open_settings() -> String {
+    "Ctrl+,".to_string()
+}
+fn default_sc_quit() -> String {
+    "Ctrl+Q".to_string()
 }
 
 #[cfg(test)]

@@ -12,8 +12,8 @@ pub mod theme;
 
 pub use composer::ComposeMode;
 pub use config::{
-    AccountConfig, AppConfig, AppPaths, AppearanceConfig, CacheConfig, ComposerConfig,
-    SecurityConfig, WindowStateConfig,
+    AccountAlias, AccountConfig, AppConfig, AppPaths, AppearanceConfig, CacheConfig,
+    ComposerConfig, SecurityConfig, ShortcutsConfig, WindowStateConfig,
 };
 pub use error::{MailError, Result};
 pub use models::*;

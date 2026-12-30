@@ -1,5 +1,5 @@
 Name:           tenebraemail
-Version:        %{?_version}%{!?_version:0.1.0}
+Version:        %{?_version}%{!?_version:0.2.0}
 Release:        1%{?dist}
 Summary:        Lightweight desktop email client in Rust with KDE Frameworks 6
 
@@ -38,9 +38,11 @@ install -Dm644 "%{_src_root}/data/tenebraemail.notifyrc" \
   "%{buildroot}%{_datadir}/knotifications6/tenebraemail.notifyrc"
 install -Dm644 "%{_src_root}/LICENSE" \
   "%{buildroot}%{_licensedir}/%{name}/LICENSE"
+install -Dm644 "%{_src_root}/THIRD-PARTY-NOTICES.md" \
+  "%{buildroot}%{_licensedir}/%{name}/THIRD-PARTY-NOTICES.md"
 
 %files
-%license LICENSE
+%license LICENSE THIRD-PARTY-NOTICES.md
 %{_bindir}/tenebraemail
 %{_datadir}/applications/org.tenebraemail.app.desktop
 %{_datadir}/icons/hicolor/scalable/apps/org.tenebraemail.app.svg

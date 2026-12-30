@@ -1,6 +1,6 @@
 # Maintainer: TenebraeMail Contributors
 pkgname=tenebraemail
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Lightweight cross-platform desktop email client in Rust with KDE Frameworks 6 & Kirigami 6"
 arch=('x86_64')
@@ -52,4 +52,6 @@ package() {
     "$pkgdir/usr/share/knotifications6/tenebraemail.notifyrc"
   install -Dm644 "$src_root/LICENSE" \
     "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$src_root/THIRD-PARTY-NOTICES.md" \
+    "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-NOTICES.md"
 }

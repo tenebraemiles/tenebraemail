@@ -1,5 +1,6 @@
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -86,12 +87,14 @@ pub mod qobject {
         #[qproperty(QString, status_message)]
         #[qproperty(QString, error_message)]
         #[qproperty(QString, config_path)]
+        #[qproperty(QString, app_version)]
         #[qproperty(QString, keyring_backend)]
         #[qproperty(QString, cipher_name)]
         #[qproperty(QString, security_json)]
         #[qproperty(QString, composer_config_json)]
         #[qproperty(QString, appearance_json)]
         #[qproperty(QString, window_state_json)]
+        #[qproperty(QString, shortcuts_json)]
         #[qproperty(QString, themes_json)]
         #[qproperty(QString, active_theme_json)]
         #[qproperty(QString, themes_dir)]
@@ -105,6 +108,8 @@ pub mod qobject {
         #[qproperty(i64, cache_attachment_count)]
         #[qproperty(bool, is_syncing)]
         #[qproperty(bool, vault_locked)]
+        #[qproperty(i64, pending_action_count)]
+        #[qproperty(QString, pending_action_summary)]
         type MailController = super::MailControllerRust;
 
         #[qsignal]
@@ -168,6 +173,19 @@ pub mod qobject {
         );
 
         #[qinvokable]
+        fn set_account_notifications_enabled(
+            self: Pin<&mut MailController>,
+            account_id: QString,
+            enabled: bool,
+        );
+
+        #[qinvokable]
+        fn set_all_notifications_enabled(self: Pin<&mut MailController>, enabled: bool);
+
+        #[qinvokable]
+        fn sync_account_aliases(self: Pin<&mut MailController>, account_id: QString);
+
+        #[qinvokable]
         fn toggle_read(self: Pin<&mut MailController>, message_id: QString);
 
         #[qinvokable]
@@ -178,6 +196,12 @@ pub mod qobject {
 
         #[qinvokable]
         fn delete_message(self: Pin<&mut MailController>, message_id: QString);
+
+        #[qinvokable]
+        fn empty_trash(self: Pin<&mut MailController>, account_id: QString);
+
+        #[qinvokable]
+        fn clear_action_queue(self: Pin<&mut MailController>);
 
         #[qinvokable]
         fn save_attachment_to_dir(
@@ -260,6 +284,12 @@ pub mod qobject {
         #[qinvokable]
         fn update_composer_config_json(self: Pin<&mut MailController>, composer_json: QString);
 
+        #[qinvokable]
+        fn update_shortcuts_json(self: Pin<&mut MailController>, shortcuts_json: QString);
+
+        #[qinvokable]
+        fn reset_shortcuts(self: Pin<&mut MailController>);
+
         // Themes & workspace layout
         #[qinvokable]
         fn apply_theme(self: Pin<&mut MailController>, theme_id: QString);
@@ -290,6 +320,64 @@ pub mod qobject {
     impl cxx_qt::Threading for MailController {}
 }
 
+#[derive(Debug, Clone)]
+enum PendingActionKind {
+    DeleteMessage {
+        message_id: String,
+        label: String,
+    },
+    SetMessageFlags {
+        message_id: String,
+        flags: MessageFlags,
+        label: String,
+        notify_on_success: bool,
+    },
+    EmptyTrash {
+        account_id: String,
+        trash_folder_id: String,
+        label: String,
+    },
+}
+
+impl PendingActionKind {
+    fn label(&self) -> &str {
+        match self {
+            Self::DeleteMessage { label, .. }
+            | Self::SetMessageFlags { label, .. }
+            | Self::EmptyTrash { label, .. } => label,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ActionQueueState {
+    epoch: u64,
+    pending: VecDeque<PendingActionKind>,
+    active: Option<PendingActionKind>,
+    active_abort: Option<tokio::task::AbortHandle>,
+    worker_running: bool,
+    pending_delete_ids: HashSet<String>,
+    pending_empty_folder_ids: HashSet<String>,
+    pending_flag_overrides: HashMap<String, MessageFlags>,
+}
+
+impl ActionQueueState {
+    fn total_count(&self) -> i64 {
+        let active_n = if self.active.is_some() { 1 } else { 0 };
+        (active_n + self.pending.len()) as i64
+    }
+
+    fn summary(&self) -> String {
+        if let Some(ref act) = self.active {
+            act.label().to_string()
+        } else if let Some(front) = self.pending.front() {
+            front.label().to_string()
+        } else {
+            String::new()
+        }
+    }
+}
+
 pub struct MailControllerRust {
     accounts_json: QString,
     folders_json: QString,
@@ -303,12 +391,14 @@ pub struct MailControllerRust {
     status_message: QString,
     error_message: QString,
     config_path: QString,
+    app_version: QString,
     keyring_backend: QString,
     cipher_name: QString,
     security_json: QString,
     composer_config_json: QString,
     appearance_json: QString,
     window_state_json: QString,
+    shortcuts_json: QString,
     themes_json: QString,
     active_theme_json: QString,
     themes_dir: QString,
@@ -322,10 +412,13 @@ pub struct MailControllerRust {
     cache_attachment_count: i64,
     is_syncing: bool,
     vault_locked: bool,
+    pending_action_count: i64,
+    pending_action_summary: QString,
 
     service: Arc<MailService>,
     runtime: Arc<tokio::runtime::Runtime>,
     web_auth_abort: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+    action_queue: Arc<Mutex<ActionQueueState>>,
 }
 
 impl Default for MailControllerRust {
@@ -365,6 +458,7 @@ impl Default for MailControllerRust {
             status_message: QString::from("Ready"),
             error_message: QString::from(""),
             config_path: QString::from(config_path.as_str()),
+            app_version: QString::from(env!("CARGO_PKG_VERSION")),
             keyring_backend: QString::from(keyring_backend.as_str()),
             cipher_name: QString::from(tenebraemail_core::crypto::CIPHER_NAME),
             security_json: QString::from(
@@ -378,6 +472,9 @@ impl Default for MailControllerRust {
             ),
             window_state_json: QString::from(
                 serde_json::to_string(&cfg.window_state).unwrap_or_else(|_| "{}".into()).as_str(),
+            ),
+            shortcuts_json: QString::from(
+                serde_json::to_string(&cfg.shortcuts).unwrap_or_else(|_| "{}".into()).as_str(),
             ),
             themes_json: QString::from(
                 serde_json::to_string(&themes).unwrap_or_else(|_| "[]".into()).as_str(),
@@ -398,9 +495,12 @@ impl Default for MailControllerRust {
             cache_attachment_count: 0,
             is_syncing: false,
             vault_locked,
+            pending_action_count: 0,
+            pending_action_summary: QString::from(""),
             service,
             runtime,
             web_auth_abort: Arc::new(Mutex::new(None)),
+            action_queue: Arc::new(Mutex::new(ActionQueueState::default())),
         }
     }
 }
@@ -453,6 +553,10 @@ struct AccountFormInput {
     pop3_leave_on_server: bool,
     #[serde(default = "default_true")]
     sync_sent_folder: bool,
+    #[serde(default = "default_true")]
+    notifications_enabled: bool,
+    #[serde(default)]
+    aliases: Vec<tenebraemail_core::AccountAlias>,
 }
 
 fn default_true() -> bool {
@@ -519,7 +623,27 @@ impl AccountFormInput {
             pop3_leave_on_server: self.pop3_leave_on_server,
             sync_sent_folder: self.sync_sent_folder,
             enabled: true,
+            notifications_enabled: self.notifications_enabled,
+            aliases: self
+                .aliases
+                .into_iter()
+                .filter(|a| !a.email.trim().is_empty() && a.email.contains('@'))
+                .collect(),
         }
+    }
+}
+
+fn truncate_label(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "(No Subject)".to_string();
+    }
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 
@@ -562,6 +686,9 @@ impl qobject::MailController {
         if let Ok(j) = serde_json::to_string(&cfg.composer) {
             self.as_mut()
                 .set_composer_config_json(QString::from(j.as_str()));
+        }
+        if let Ok(j) = serde_json::to_string(&cfg.shortcuts) {
+            self.as_mut().set_shortcuts_json(QString::from(j.as_str()));
         }
         self.as_mut().refresh_appearance_state();
         self.as_mut().set_cache_max_mb(cfg.cache.max_size_mb as i64);
@@ -679,7 +806,34 @@ impl qobject::MailController {
         };
 
         match res {
-            Ok(msgs) => {
+            Ok(mut msgs) => {
+                // Apply optimistic pending delete/empty/flag state so UI responds immediately while
+                // queued actions commit to the remote server.
+                let (del_ids, empty_flds, flag_overrides) = {
+                    let q = self
+                        .rust()
+                        .action_queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    (
+                        q.pending_delete_ids.clone(),
+                        q.pending_empty_folder_ids.clone(),
+                        q.pending_flag_overrides.clone(),
+                    )
+                };
+                if !del_ids.is_empty() || !empty_flds.is_empty() {
+                    msgs.retain(|m| {
+                        !del_ids.contains(&m.id) && !empty_flds.contains(&m.folder_id)
+                    });
+                }
+                if !flag_overrides.is_empty() {
+                    for m in &mut msgs {
+                        if let Some(ov) = flag_overrides.get(&m.id) {
+                            m.flags = *ov;
+                        }
+                    }
+                }
+
                 if let Ok(j) = serde_json::to_string(&msgs) {
                     self.as_mut().set_messages_json(QString::from(j.as_str()));
                 }
@@ -706,31 +860,48 @@ impl qobject::MailController {
         message_id: &str,
         allow_remote_images: bool,
     ) {
+        let (is_pending_del, flag_override) = {
+            let q = self
+                .rust()
+                .action_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                q.pending_delete_ids.contains(message_id),
+                q.pending_flag_overrides.get(message_id).copied(),
+            )
+        };
+        if is_pending_del {
+            self.as_mut().set_selected_message_id(QString::from(""));
+            self.as_mut().set_current_message_json(QString::from(""));
+            return;
+        }
+
         let svc = self.rust().service.clone();
         self.as_mut()
             .set_selected_message_id(QString::from(message_id));
         match svc.get_message_detail(message_id, allow_remote_images) {
-            Ok(Some(detail)) => {
+            Ok(Some(mut detail)) => {
+                if let Some(ov) = flag_override {
+                    detail.envelope.flags = ov;
+                }
                 let was_unread = !detail.envelope.flags.seen;
+                if was_unread {
+                    detail.envelope.flags.seen = true;
+                }
                 if let Ok(j) = serde_json::to_string(&detail) {
                     self.as_mut()
                         .set_current_message_json(QString::from(j.as_str()));
                 }
-                // Automatically mark message as read when opened.
+                // Automatically mark message as read via the immediate FIFO action queue.
                 if was_unread {
-                    let mut new_flags = detail.envelope.flags;
-                    new_flags.seen = true;
-                    let mid = message_id.to_string();
-                    let rt = self.rust().runtime.clone();
-                    let qt_thread = self.qt_thread();
-                    rt.spawn(async move {
-                        let _ = svc.set_message_flags(&mid, new_flags).await;
-                        let _ = qt_thread.queue(move |mut qobj| {
-                            let acct = qobj.selected_account_id().to_string();
-                            let fld = qobj.selected_folder_id().to_string();
-                            qobj.as_mut().reload_folders(&acct);
-                            qobj.as_mut().reload_messages(&acct, &fld);
-                        });
+                    let subj = detail.envelope.subject.clone();
+                    let label = format!("Marking \"{}\" as read", truncate_label(&subj, 36));
+                    self.as_mut().enqueue_action(PendingActionKind::SetMessageFlags {
+                        message_id: message_id.to_string(),
+                        flags: detail.envelope.flags,
+                        label,
+                        notify_on_success: false,
                     });
                 }
             }
@@ -909,14 +1080,36 @@ impl qobject::MailController {
                 qobj.as_mut().set_is_syncing(false);
                 match res {
                     Ok(count) => {
+                        let should_notify = qobj
+                            .rust()
+                            .service
+                            .should_notify_for_account(&synced_acct);
                         let msg = if count == 0 {
                             "Mailbox is up to date".to_string()
                         } else {
                             let m = format!("Synced {count} new message(s)");
-                            notify_kde("TenebraeMail — New Mail", &m);
+                            if should_notify {
+                                let acct_label = qobj
+                                    .rust()
+                                    .service
+                                    .config_snapshot()
+                                    .find_account(&synced_acct)
+                                    .map(|a| {
+                                        if a.display_name.trim().is_empty() {
+                                            a.email.clone()
+                                        } else {
+                                            a.display_name.clone()
+                                        }
+                                    });
+                                let title = match acct_label {
+                                    Some(name) => format!("TenebraeMail — {name}"),
+                                    None => "TenebraeMail — New Mail".to_string(),
+                                };
+                                notify_kde(&title, &m);
+                            }
                             m
                         };
-                        if !silent || count > 0 {
+                        if !silent || (count > 0 && should_notify) {
                             qobj.as_mut().set_status_message(QString::from(msg.as_str()));
                             qobj.as_mut()
                                 .toast_message(QString::from(msg.as_str()), false);
@@ -975,40 +1168,137 @@ impl qobject::MailController {
         }
     }
 
-    pub fn toggle_read(mut self: Pin<&mut Self>, message_id: QString) {
-        self.as_mut().mutate_flag(&message_id.to_string(), |f| f.seen = !f.seen);
-    }
-
-    pub fn toggle_starred(mut self: Pin<&mut Self>, message_id: QString) {
-        self.as_mut()
-            .mutate_flag(&message_id.to_string(), |f| f.flagged = !f.flagged);
-    }
-
-    fn mutate_flag(
-        self: Pin<&mut Self>,
-        message_id: &str,
-        mutator: impl FnOnce(&mut MessageFlags) + Send + 'static,
+    pub fn set_account_notifications_enabled(
+        mut self: Pin<&mut Self>,
+        account_id: QString,
+        enabled: bool,
     ) {
+        let acct = account_id.to_string();
+        let svc = self.rust().service.clone();
+        match svc.set_account_notifications_enabled(&acct, enabled) {
+            Ok(updated) => {
+                self.as_mut().refresh_all();
+                self.as_mut().refresh_appearance_state();
+                let label = if updated.display_name.trim().is_empty() {
+                    updated.email.as_str()
+                } else {
+                    updated.display_name.as_str()
+                };
+                let msg = if updated.notifications_enabled {
+                    format!("Notifications enabled for {label}")
+                } else {
+                    format!("Notifications disabled for {label}")
+                };
+                self.as_mut()
+                    .toast_message(QString::from(msg.as_str()), false);
+            }
+            Err(e) => {
+                self.as_mut()
+                    .toast_message(QString::from(e.to_string().as_str()), true);
+            }
+        }
+    }
+
+    pub fn set_all_notifications_enabled(mut self: Pin<&mut Self>, enabled: bool) {
+        let svc = self.rust().service.clone();
+        match svc.set_all_notifications_enabled(enabled) {
+            Ok(()) => {
+                self.as_mut().refresh_all();
+                self.as_mut().refresh_appearance_state();
+                let msg = if enabled {
+                    "Notifications enabled for all accounts"
+                } else {
+                    "Notifications disabled for all accounts"
+                };
+                self.as_mut().toast_message(QString::from(msg), false);
+            }
+            Err(e) => {
+                self.as_mut()
+                    .toast_message(QString::from(e.to_string().as_str()), true);
+            }
+        }
+    }
+
+    pub fn sync_account_aliases(self: Pin<&mut Self>, account_id: QString) {
+        let acct = account_id.to_string();
+        if acct.is_empty() || acct == LOCAL_WELCOME_ACCOUNT_ID {
+            return;
+        }
         let svc = self.rust().service.clone();
         let rt = self.rust().runtime.clone();
         let qt_thread = self.qt_thread();
-        let mid = message_id.to_string();
 
         rt.spawn(async move {
-            if let Ok(Some(detail)) = svc.get_message_detail(&mid, false) {
-                let mut flags = detail.envelope.flags;
-                mutator(&mut flags);
-                let _ = svc.set_message_flags(&mid, flags).await;
-            }
-            let _ = qt_thread.queue(move |mut qobj| {
-                let acct = qobj.selected_account_id().to_string();
-                let fld = qobj.selected_folder_id().to_string();
-                qobj.as_mut().reload_folders(&acct);
-                qobj.as_mut().reload_messages(&acct, &fld);
-                if qobj.selected_message_id().to_string() == mid {
-                    qobj.as_mut().load_message_detail(&mid, false);
+            let res = svc.sync_account_aliases(&acct).await;
+            let _ = qt_thread.queue(move |mut qobj| match res {
+                Ok(aliases) => {
+                    qobj.as_mut().refresh_all();
+                    let msg = format!("Synced {} sender alias(es)", aliases.len());
+                    qobj.as_mut()
+                        .toast_message(QString::from(msg.as_str()), false);
+                }
+                Err(e) => {
+                    qobj.as_mut()
+                        .toast_message(QString::from(e.to_string().as_str()), true);
                 }
             });
+        });
+    }
+
+    pub fn toggle_read(mut self: Pin<&mut Self>, message_id: QString) {
+        let mid = message_id.to_string();
+        self.as_mut().mutate_flag(&mid, |f| f.seen = !f.seen, |f, subj| {
+            if f.seen {
+                format!("Marking \"{subj}\" as read")
+            } else {
+                format!("Marking \"{subj}\" as unread")
+            }
+        });
+    }
+
+    pub fn toggle_starred(mut self: Pin<&mut Self>, message_id: QString) {
+        let mid = message_id.to_string();
+        self.as_mut().mutate_flag(&mid, |f| f.flagged = !f.flagged, |f, subj| {
+            if f.flagged {
+                format!("Starring \"{subj}\"")
+            } else {
+                format!("Unstarring \"{subj}\"")
+            }
+        });
+    }
+
+    fn mutate_flag(
+        mut self: Pin<&mut Self>,
+        message_id: &str,
+        mutator: impl FnOnce(&mut MessageFlags),
+        label_fn: impl FnOnce(&MessageFlags, &str) -> String,
+    ) {
+        let svc = self.rust().service.clone();
+        let Ok(Some(detail)) = svc.get_message_detail(message_id, false) else {
+            return;
+        };
+        let mut flags = {
+            let q = self
+                .rust()
+                .action_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.pending_delete_ids.contains(message_id) {
+                return;
+            }
+            q.pending_flag_overrides
+                .get(message_id)
+                .copied()
+                .unwrap_or(detail.envelope.flags)
+        };
+        mutator(&mut flags);
+        let subj = truncate_label(&detail.envelope.subject, 36);
+        let label = label_fn(&flags, &subj);
+        self.as_mut().enqueue_action(PendingActionKind::SetMessageFlags {
+            message_id: message_id.to_string(),
+            flags,
+            label,
+            notify_on_success: true,
         });
     }
 
@@ -1034,32 +1324,417 @@ impl qobject::MailController {
         }
     }
 
-    pub fn delete_message(self: Pin<&mut Self>, message_id: QString) {
-        let svc = self.rust().service.clone();
-        let rt = self.rust().runtime.clone();
-        let qt_thread = self.qt_thread();
+    pub fn delete_message(mut self: Pin<&mut Self>, message_id: QString) {
         let mid = message_id.to_string();
+        if mid.is_empty() {
+            return;
+        }
+        {
+            let q = self
+                .rust()
+                .action_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.pending_delete_ids.contains(&mid) {
+                return;
+            }
+        }
+        let subj = self
+            .rust()
+            .service
+            .get_message_detail(&mid, false)
+            .ok()
+            .flatten()
+            .map(|d| truncate_label(&d.envelope.subject, 36))
+            .unwrap_or_else(|| "message".to_string());
+        let label = format!("Deleting \"{subj}\"");
+        self.as_mut().enqueue_action(PendingActionKind::DeleteMessage {
+            message_id: mid,
+            label,
+        });
+    }
 
-        rt.spawn(async move {
-            let res = svc.delete_message(&mid).await;
-            let _ = qt_thread.queue(move |mut qobj| {
-                match res {
-                    Ok(()) => {
-                        qobj.as_mut().set_selected_message_id(QString::from(""));
-                        qobj.as_mut().set_current_message_json(QString::from(""));
-                        qobj.as_mut().refresh_cache_stats();
-                        let acct = qobj.selected_account_id().to_string();
-                        qobj.as_mut().reload_folders(&acct);
+    /// Permanently empties the Trash folder for `account_id` via the immediate FIFO action queue.
+    pub fn empty_trash(mut self: Pin<&mut Self>, account_id: QString) {
+        let acct = {
+            let s = account_id.to_string();
+            if s.is_empty() {
+                self.selected_account_id().to_string()
+            } else {
+                s
+            }
+        };
+        if acct.is_empty() {
+            return;
+        }
+        let svc = self.rust().service.clone();
+        let Ok(folders) = svc.list_folders(&acct) else {
+            return;
+        };
+        let Some(trash) = folders
+            .iter()
+            .find(|f| f.role == FolderRole::Trash && f.selectable)
+            .or_else(|| folders.iter().find(|f| f.role == FolderRole::Trash))
+        else {
+            self.as_mut()
+                .toast_message(QString::from("No Trash folder found for this account"), true);
+            return;
+        };
+
+        {
+            let q = self
+                .rust()
+                .action_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.pending_empty_folder_ids.contains(&trash.id) {
+                return;
+            }
+        }
+
+        let acct_name = svc
+            .config_snapshot()
+            .find_account(&acct)
+            .map(|a| {
+                if a.display_name.trim().is_empty() {
+                    a.email.clone()
+                } else {
+                    a.display_name.clone()
+                }
+            })
+            .unwrap_or_else(|| "Account".to_string());
+        let label = format!("Emptying Trash ({})", truncate_label(&acct_name, 28));
+        self.as_mut().enqueue_action(PendingActionKind::EmptyTrash {
+            account_id: acct,
+            trash_folder_id: trash.id.clone(),
+            label,
+        });
+    }
+
+    /// Cancels any active remote action and clears the pending action queue
+    /// (invoked when the user explicitly confirms exiting before all actions complete).
+    pub fn clear_action_queue(mut self: Pin<&mut Self>) {
+        let cleared_count = {
+            let mut q = self
+                .rust()
+                .action_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let count = q.total_count();
+            q.epoch = q.epoch.wrapping_add(1);
+            q.pending.clear();
+            q.active = None;
+            if let Some(abort) = q.active_abort.take() {
+                abort.abort();
+            }
+            q.worker_running = false;
+            q.pending_delete_ids.clear();
+            q.pending_empty_folder_ids.clear();
+            q.pending_flag_overrides.clear();
+            count
+        };
+        tracing::warn!("Cleared {cleared_count} pending mail action(s) from queue");
+        self.as_mut().set_pending_action_count(0);
+        self.as_mut().set_pending_action_summary(QString::from(""));
+        self.as_mut()
+            .set_status_message(QString::from("Pending actions cancelled"));
+        let acct = self.selected_account_id().to_string();
+        let fld = self.selected_folder_id().to_string();
+        if !acct.is_empty() {
+            self.as_mut().reload_folders(&acct);
+            if !fld.is_empty() {
+                self.as_mut().reload_messages(&acct, &fld);
+            }
+        }
+    }
+
+    fn enqueue_action(mut self: Pin<&mut Self>, action: PendingActionKind) {
+        let (should_spawn, count, summary, epoch, cleared_selected, cleared_folder) = {
+            let mut q = self
+                .rust()
+                .action_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (cleared_sel, cleared_fld) = match &action {
+                PendingActionKind::DeleteMessage { message_id, .. } => {
+                    q.pending_delete_ids.insert(message_id.clone());
+                    q.pending_flag_overrides.remove(message_id);
+                    (Some(message_id.clone()), None)
+                }
+                PendingActionKind::SetMessageFlags {
+                    message_id, flags, ..
+                } => {
+                    q.pending_flag_overrides.insert(message_id.clone(), *flags);
+                    (None, None)
+                }
+                PendingActionKind::EmptyTrash {
+                    trash_folder_id, ..
+                } => {
+                    q.pending_empty_folder_ids.insert(trash_folder_id.clone());
+                    (None, Some(trash_folder_id.clone()))
+                }
+            };
+            q.pending.push_back(action);
+            let spawn = !q.worker_running;
+            if spawn {
+                q.worker_running = true;
+            }
+            (
+                spawn,
+                q.total_count(),
+                q.summary(),
+                q.epoch,
+                cleared_sel,
+                cleared_fld,
+            )
+        };
+
+        self.as_mut().set_pending_action_count(count);
+        self.as_mut()
+            .set_pending_action_summary(QString::from(summary.as_str()));
+        self.as_mut()
+            .set_status_message(QString::from(format!("{summary}…").as_str()));
+
+        // Apply optimistic UI update immediately.
+        if let Some(del_mid) = cleared_selected {
+            if self.selected_message_id().to_string() == del_mid {
+                self.as_mut().set_selected_message_id(QString::from(""));
+                self.as_mut().set_current_message_json(QString::from(""));
+            }
+        }
+        if let Some(empty_fid) = cleared_folder {
+            if self.selected_folder_id().to_string() == empty_fid {
+                self.as_mut().set_selected_message_id(QString::from(""));
+                self.as_mut().set_current_message_json(QString::from(""));
+            }
+        }
+        let acct = self.selected_account_id().to_string();
+        let fld = self.selected_folder_id().to_string();
+        if !acct.is_empty() && !fld.is_empty() {
+            self.as_mut().reload_messages(&acct, &fld);
+        }
+
+        if should_spawn {
+            let svc = self.rust().service.clone();
+            let rt = self.rust().runtime.clone();
+            let queue = self.rust().action_queue.clone();
+            let qt_thread = self.qt_thread();
+
+            rt.spawn(async move {
+                loop {
+                    let (next_action, start_count, start_summary) = {
+                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.epoch != epoch {
+                            return;
+                        }
+                        match q.pending.pop_front() {
+                            Some(act) => {
+                                q.active = Some(act.clone());
+                                (act, q.total_count(), q.summary())
+                            }
+                            None => {
+                                q.active = None;
+                                q.active_abort = None;
+                                q.worker_running = false;
+                                let _ = qt_thread.queue(move |mut qobj| {
+                                    qobj.as_mut().set_pending_action_count(0);
+                                    qobj.as_mut()
+                                        .set_pending_action_summary(QString::from(""));
+                                });
+                                return;
+                            }
+                        }
+                    };
+
+                    let start_summary_ui = start_summary.clone();
+                    let _ = qt_thread.queue(move |mut qobj| {
+                        qobj.as_mut().set_pending_action_count(start_count);
                         qobj.as_mut()
-                            .toast_message(QString::from("Message moved to Trash / deleted"), false);
+                            .set_pending_action_summary(QString::from(start_summary_ui.as_str()));
+                    });
+
+                    // Execute the remote + cache commit inside an abortable child task so
+                    // clear_action_queue() can stop it immediately on forced exit.
+                    let svc_task = svc.clone();
+                    let action_for_task = next_action.clone();
+                    let handle = tokio::spawn(async move {
+                        match action_for_task {
+                            PendingActionKind::DeleteMessage { message_id, .. } => {
+                                svc_task
+                                    .delete_message(&message_id)
+                                    .await
+                                    .map(|moved_to_trash| {
+                                        if moved_to_trash {
+                                            "Message moved to Trash".to_string()
+                                        } else {
+                                            "Message permanently deleted".to_string()
+                                        }
+                                    })
+                            }
+                            PendingActionKind::SetMessageFlags {
+                                message_id,
+                                flags,
+                                notify_on_success,
+                                ..
+                            } => svc_task.set_message_flags(&message_id, flags).await.map(|()| {
+                                if notify_on_success {
+                                    "Updated message flags".to_string()
+                                } else {
+                                    String::new()
+                                }
+                            }),
+                            PendingActionKind::EmptyTrash { account_id, .. } => {
+                                svc_task.empty_trash(&account_id).await.map(|removed| {
+                                    if removed == 0 {
+                                        "Trash is already empty".to_string()
+                                    } else if removed == 1 {
+                                        "Trash emptied (1 message permanently deleted)".to_string()
+                                    } else {
+                                        format!(
+                                            "Trash emptied ({removed} messages permanently deleted)"
+                                        )
+                                    }
+                                })
+                            }
+                        }
+                    });
+
+                    {
+                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.epoch != epoch {
+                            handle.abort();
+                            return;
+                        }
+                        q.active_abort = Some(handle.abort_handle());
                     }
-                    Err(e) => {
-                        qobj.as_mut()
-                            .toast_message(QString::from(e.to_string().as_str()), true);
+
+                    let outcome = match handle.await {
+                        Ok(res) => res.map_err(|e| e.to_string()),
+                        Err(join_err) if join_err.is_cancelled() => return,
+                        Err(join_err) => Err(format!("Action task panicked: {join_err}")),
+                    };
+
+                    let (remaining_count, next_summary, finished_mid, was_delete) = {
+                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.epoch != epoch {
+                            return;
+                        }
+                        q.active = None;
+                        q.active_abort = None;
+                        let (mid, is_del) = match &next_action {
+                            PendingActionKind::DeleteMessage { message_id, .. } => {
+                                let still_del = q.pending.iter().any(|a| {
+                                    matches!(
+                                        a,
+                                        PendingActionKind::DeleteMessage { message_id: m, .. }
+                                        if m == message_id
+                                    )
+                                });
+                                if !still_del {
+                                    q.pending_delete_ids.remove(message_id);
+                                }
+                                (message_id.clone(), true)
+                            }
+                            PendingActionKind::SetMessageFlags { message_id, .. } => {
+                                let still_flag = q.pending.iter().any(|a| {
+                                    matches!(
+                                        a,
+                                        PendingActionKind::SetMessageFlags { message_id: m, .. }
+                                        if m == message_id
+                                    )
+                                });
+                                if !still_flag {
+                                    q.pending_flag_overrides.remove(message_id);
+                                }
+                                (message_id.clone(), false)
+                            }
+                            PendingActionKind::EmptyTrash {
+                                trash_folder_id, ..
+                            } => {
+                                let still_empty = q.pending.iter().any(|a| {
+                                    matches!(
+                                        a,
+                                        PendingActionKind::EmptyTrash {
+                                            trash_folder_id: f,
+                                            ..
+                                        }
+                                        if f == trash_folder_id
+                                    )
+                                });
+                                if !still_empty {
+                                    q.pending_empty_folder_ids.remove(trash_folder_id);
+                                }
+                                (String::new(), true)
+                            }
+                        };
+                        (q.total_count(), q.summary(), mid, is_del)
+                    };
+
+                    match &outcome {
+                        Ok(done_msg) => {
+                            tracing::info!(
+                                "Committed queued action '{}' ({} remaining)",
+                                next_action.label(),
+                                remaining_count
+                            );
+                            let done_msg = done_msg.clone();
+                            let _ = qt_thread.queue(move |mut qobj| {
+                                qobj.as_mut().set_pending_action_count(remaining_count);
+                                qobj.as_mut().set_pending_action_summary(QString::from(
+                                    next_summary.as_str(),
+                                ));
+                                if was_delete {
+                                    qobj.as_mut().refresh_cache_stats();
+                                }
+                                let acct = qobj.selected_account_id().to_string();
+                                let fld = qobj.selected_folder_id().to_string();
+                                if !acct.is_empty() {
+                                    qobj.as_mut().reload_folders(&acct);
+                                    if !was_delete && !fld.is_empty() {
+                                        qobj.as_mut().reload_messages(&acct, &fld);
+                                        if qobj.selected_message_id().to_string() == finished_mid {
+                                            qobj.as_mut().load_message_detail(&finished_mid, false);
+                                        }
+                                    }
+                                }
+                                if !done_msg.is_empty() {
+                                    qobj.as_mut()
+                                        .set_status_message(QString::from(done_msg.as_str()));
+                                    if was_delete {
+                                        qobj.as_mut()
+                                            .toast_message(QString::from(done_msg.as_str()), false);
+                                    }
+                                } else if remaining_count == 0 {
+                                    qobj.as_mut().set_status_message(QString::from("Ready"));
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            let err_msg = format!("{} failed: {e}", next_action.label());
+                            tracing::error!("{err_msg}");
+                            let _ = qt_thread.queue(move |mut qobj| {
+                                qobj.as_mut().set_pending_action_count(remaining_count);
+                                qobj.as_mut().set_pending_action_summary(QString::from(
+                                    next_summary.as_str(),
+                                ));
+                                qobj.as_mut()
+                                    .set_status_message(QString::from("Action failed"));
+                                qobj.as_mut()
+                                    .toast_message(QString::from(err_msg.as_str()), true);
+                                let acct = qobj.selected_account_id().to_string();
+                                let fld = qobj.selected_folder_id().to_string();
+                                if !acct.is_empty() {
+                                    qobj.as_mut().reload_folders(&acct);
+                                    if !fld.is_empty() {
+                                        qobj.as_mut().reload_messages(&acct, &fld);
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
             });
-        });
+        }
     }
 
     pub fn save_attachment_to_dir(
@@ -1459,6 +2134,46 @@ impl qobject::MailController {
         }
     }
 
+    pub fn update_shortcuts_json(mut self: Pin<&mut Self>, shortcuts_json: QString) {
+        let svc = self.rust().service.clone();
+        match serde_json::from_str::<tenebraemail_core::ShortcutsConfig>(&shortcuts_json.to_string()) {
+            Ok(sc) => match svc.update_shortcuts(sc) {
+                Ok(saved) => {
+                    if let Ok(j) = serde_json::to_string(&saved) {
+                        self.as_mut().set_shortcuts_json(QString::from(j.as_str()));
+                    }
+                }
+                Err(e) => {
+                    self.as_mut()
+                        .toast_message(QString::from(e.to_string().as_str()), true);
+                }
+            },
+            Err(e) => {
+                self.as_mut().toast_message(
+                    QString::from(format!("Invalid shortcuts config: {e}").as_str()),
+                    true,
+                );
+            }
+        }
+    }
+
+    pub fn reset_shortcuts(mut self: Pin<&mut Self>) {
+        let svc = self.rust().service.clone();
+        match svc.reset_shortcuts() {
+            Ok(saved) => {
+                if let Ok(j) = serde_json::to_string(&saved) {
+                    self.as_mut().set_shortcuts_json(QString::from(j.as_str()));
+                }
+                self.as_mut()
+                    .toast_message(QString::from("Keyboard shortcuts reset to defaults"), false);
+            }
+            Err(e) => {
+                self.as_mut()
+                    .toast_message(QString::from(e.to_string().as_str()), true);
+            }
+        }
+    }
+
     // --- Themes & Layout ---
 
     fn refresh_appearance_state(mut self: Pin<&mut Self>) {
@@ -1730,6 +2445,23 @@ fn parse_draft_payload(raw: &str) -> tenebraemail_core::Result<DraftMessage> {
 
     let attachments = serde_json::from_value(v["attachments"].clone()).unwrap_or_default();
 
+    let from_addr = if let Some(email) = v["from_email"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let name = v["from_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Some(tenebraemail_core::EmailAddress::new(name, email))
+    } else if v["from"].is_object() {
+        serde_json::from_value(v["from"].clone()).ok()
+    } else {
+        None
+    };
+
     Ok(DraftMessage {
         id: v["id"]
             .as_str()
@@ -1737,7 +2469,7 @@ fn parse_draft_payload(raw: &str) -> tenebraemail_core::Result<DraftMessage> {
             .map(str::to_string)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         account_id: v["account_id"].as_str().unwrap_or_default().to_string(),
-        from: None,
+        from: from_addr,
         to: split_list("to"),
         cc: split_list("cc"),
         bcc: split_list("bcc"),

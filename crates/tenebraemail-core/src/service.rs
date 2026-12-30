@@ -242,6 +242,115 @@ impl MailService {
         Ok(updated)
     }
 
+    /// Returns whether desktop new-mail notifications should be emitted for `account_id`.
+    /// Requires both the global master notification switch and the account's own setting.
+    pub fn should_notify_for_account(&self, account_id: &str) -> bool {
+        let cfg = self.config_snapshot();
+        if !cfg.appearance.notifications_enabled {
+            return false;
+        }
+        cfg.find_account(account_id)
+            .map(|a| a.notifications_enabled)
+            .unwrap_or(true)
+    }
+
+    /// Enables or disables desktop notifications for a single account.
+    /// If enabling notifications for an account while the global master switch is off,
+    /// the global switch is also re-enabled so the account can notify immediately.
+    pub fn set_account_notifications_enabled(
+        &self,
+        account_id: &str,
+        enabled: bool,
+    ) -> Result<AccountConfig> {
+        let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+        let account = cfg
+            .find_account_mut(account_id)
+            .ok_or_else(|| MailError::NotFound(format!("Account {account_id}")))?;
+        account.notifications_enabled = enabled;
+        let updated = account.clone();
+        if enabled {
+            cfg.appearance.notifications_enabled = true;
+        }
+        cfg.save(&self.paths)?;
+        Ok(updated)
+    }
+
+    /// Enables or disables desktop notifications globally and across all configured accounts.
+    pub fn set_all_notifications_enabled(&self, enabled: bool) -> Result<()> {
+        let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+        cfg.appearance.notifications_enabled = enabled;
+        for acct in &mut cfg.accounts {
+            acct.notifications_enabled = enabled;
+        }
+        cfg.save(&self.paths)?;
+        Ok(())
+    }
+
+    /// Merges newly discovered aliases (e.g. from JMAP `Identity/get`) into an account
+    /// without dropping manually added aliases, and persists to `config.toml`.
+    pub fn merge_discovered_aliases(
+        &self,
+        account_id: &str,
+        discovered: Vec<crate::config::AccountAlias>,
+    ) -> Result<Vec<crate::config::AccountAlias>> {
+        let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+        let account = cfg
+            .find_account_mut(account_id)
+            .ok_or_else(|| MailError::NotFound(format!("Account {account_id}")))?;
+        let primary_lower = account.email.trim().to_ascii_lowercase();
+        for new_al in discovered {
+            let lower = new_al.email.trim().to_ascii_lowercase();
+            if lower.is_empty() || lower == primary_lower {
+                continue;
+            }
+            if let Some(existing) = account
+                .aliases
+                .iter_mut()
+                .find(|a| a.email.trim().eq_ignore_ascii_case(&lower))
+            {
+                if existing.display_name.trim().is_empty() && !new_al.display_name.trim().is_empty()
+                {
+                    existing.display_name = new_al.display_name;
+                }
+                if existing.jmap_identity_id.is_none() {
+                    existing.jmap_identity_id = new_al.jmap_identity_id;
+                }
+                if existing.reply_to.is_none() {
+                    existing.reply_to = new_al.reply_to;
+                }
+                if existing.signature_plain.is_none() {
+                    existing.signature_plain = new_al.signature_plain;
+                }
+            } else {
+                account.aliases.push(new_al);
+            }
+        }
+        let result = account.aliases.clone();
+        cfg.save(&self.paths)?;
+        Ok(result)
+    }
+
+    /// Actively fetches sender aliases from the remote server when supported (JMAP `Identity/get`,
+    /// such as Fastmail). Returns the merged alias list.
+    pub async fn sync_account_aliases(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<crate::config::AccountAlias>> {
+        let cfg = self.config_snapshot();
+        let account = cfg
+            .find_account(account_id)
+            .cloned()
+            .ok_or_else(|| MailError::NotFound(format!("Account '{account_id}' not found")))?;
+        if account.incoming_protocol != IncomingProtocol::Jmap {
+            return Err(MailError::Validation(
+                "Automatic alias discovery is supported for JMAP accounts (e.g. Fastmail). For IMAP/POP3 accounts, add aliases manually below.".to_string(),
+            ));
+        }
+        let secret = self.resolve_account_secret(&account).await?;
+        let discovered = jmap::list_identities(&account, &secret, cfg.security.strict_tls).await?;
+        self.merge_discovered_aliases(account_id, discovered)
+    }
+
     /// Tests both incoming (IMAP/POP3/JMAP) and outgoing (SMTP) connections.
     pub async fn test_account_connection(
         &self,
@@ -345,7 +454,7 @@ impl MailService {
 
         match account.incoming_protocol {
             IncomingProtocol::Imap => {
-                let (remote_folders, msgs) = imap::sync_account_single_session(
+                let (remote_folders, msgs, status_counts) = imap::sync_account_single_session(
                     &account,
                     &secret,
                     max_fetch,
@@ -368,12 +477,9 @@ impl MailService {
                     )?;
                     fetched_count += 1;
                 }
-                // Apply authoritative server UNSEEN counts reported by STATUS (e.g. Gmail's All Mail).
-                for rf in &remote_folders {
-                    if rf.role == FolderRole::Archive && (rf.total_count > 0 || rf.unread_count > 0)
-                    {
-                        let _ = cache.set_folder_counts(&rf.id, rf.total_count, rf.unread_count);
-                    }
+                // Apply authoritative server (MESSAGES, UNSEEN) counts from STATUS across all folders.
+                for (folder_id, total, unseen) in status_counts {
+                    let _ = cache.set_folder_counts(&folder_id, total, unseen);
                 }
             }
             IncomingProtocol::Pop3 => {
@@ -407,30 +513,50 @@ impl MailService {
             }
             IncomingProtocol::Jmap => {
                 let remote_folders = jmap::list_folders(&account, &secret, strict_tls).await?;
-                for folder in &remote_folders {
-                    cache.upsert_folder(folder)?;
+                cache.sync_remote_folder_list(&account.id, &remote_folders)?;
+                // Automatically discover JMAP sender identities / aliases (e.g. Fastmail).
+                if let Ok(remote_aliases) =
+                    jmap::list_identities(&account, &secret, strict_tls).await
+                {
+                    let _ = self.merge_discovered_aliases(&account.id, remote_aliases);
                 }
                 let folders = cache.list_folders(&account.id)?;
-                for folder in folders.iter().filter(|f| {
-                    matches!(f.role, FolderRole::Inbox | FolderRole::Sent)
-                }) {
-                    let msgs = jmap::fetch_folder_messages(
+                for folder in folders.iter().filter(|f| f.selectable) {
+                    let folder_limit = if matches!(
+                        folder.role,
+                        FolderRole::Inbox | FolderRole::Sent | FolderRole::Drafts
+                    ) {
+                        max_fetch
+                    } else {
+                        max_fetch.min(25)
+                    };
+                    match jmap::fetch_folder_messages(
                         &account,
                         &secret,
                         folder,
-                        max_fetch,
+                        folder_limit,
                         strict_tls,
                     )
-                    .await?;
-                    for m in msgs {
-                        cache.upsert_message(
-                            &m.envelope,
-                            Some(&m.body),
-                            &m.attachments,
-                            cache_atts,
-                            max_att_bytes,
-                        )?;
-                        fetched_count += 1;
+                    .await
+                    {
+                        Ok(msgs) => {
+                            for m in msgs {
+                                cache.upsert_message(
+                                    &m.envelope,
+                                    Some(&m.body),
+                                    &m.attachments,
+                                    cache_atts,
+                                    max_att_bytes,
+                                )?;
+                                fetched_count += 1;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "Skipping JMAP folder '{}' during sync: {e}",
+                                folder.remote_path
+                            );
+                        }
                     }
                 }
             }
@@ -591,19 +717,32 @@ impl MailService {
         }))
     }
 
-    /// Updates message flags locally (propagating across Gmail label siblings) and
-    /// synchronizes remotely on IMAP accounts, checking `[Gmail]/All Mail` unread count
-    /// for changes right after marking read/unread.
+    fn is_gmail_account(account: &AccountConfig, folders: &[Folder]) -> bool {
+        account
+            .incoming_host
+            .to_ascii_lowercase()
+            .contains("gmail.com")
+            || account.oauth_provider.as_deref() == Some("google")
+            || folders.iter().any(|f| {
+                let p = f.remote_path.to_ascii_lowercase();
+                p.starts_with("[gmail]/") || p.starts_with("[google mail]/")
+            })
+    }
+
+    /// Commits message flag changes to the remote server FIRST (IMAP/JMAP), then updates
+    /// the local encrypted cache (propagating across Gmail label siblings) and refreshes
+    /// authoritative folder unread counts.
     pub async fn set_message_flags(&self, message_id: &str, flags: MessageFlags) -> Result<()> {
         let cache = self.require_cache()?;
         let msg_info = cache.get_message(message_id)?;
-        cache.update_flags(message_id, flags)?;
+        let mut imap_status_updates: Vec<(String, u32, u32)> = Vec::new();
 
         if let Some((env, _, _)) = msg_info {
             let cfg = self.config_snapshot();
             if let Some(account) = cfg.find_account(&env.account_id) {
-                if account.incoming_protocol == IncomingProtocol::Imap {
-                    if let Ok(secret) = self.resolve_account_secret(account).await {
+                match account.incoming_protocol {
+                    IncomingProtocol::Imap => {
+                        let secret = self.resolve_account_secret(account).await?;
                         let account_folders = cache.list_folders(&account.id)?;
                         let remote_folder = account_folders
                             .iter()
@@ -614,15 +753,7 @@ impl MailService {
                         // On Gmail (or IMAP accounts with an All Mail / Archive folder), check
                         // All Mail (and Inbox when toggling inside All Mail) for updated unread counts.
                         let mut status_targets: Vec<(String, String)> = Vec::new();
-                        let is_gmail = account
-                            .incoming_host
-                            .to_ascii_lowercase()
-                            .contains("gmail.com")
-                            || account.oauth_provider.as_deref() == Some("google")
-                            || account_folders.iter().any(|f| {
-                                let p = f.remote_path.to_ascii_lowercase();
-                                p.starts_with("[gmail]/") || p.starts_with("[google mail]/")
-                            });
+                        let is_gmail = Self::is_gmail_account(account, &account_folders);
 
                         if is_gmail {
                             for f in &account_folders {
@@ -643,7 +774,7 @@ impl MailService {
                         let remote_status_paths: Vec<String> =
                             status_targets.iter().map(|(_, rp)| rp.clone()).collect();
 
-                        if let Ok(updated) = imap::update_remote_flags_and_check_status(
+                        let updated = imap::update_remote_flags_and_check_status(
                             account,
                             &secret,
                             &remote_folder,
@@ -652,23 +783,41 @@ impl MailService {
                             &remote_status_paths,
                             cfg.security.strict_tls,
                         )
-                        .await
-                        {
-                            for (remote_path, total, unseen) in updated {
-                                if let Some((fid, _)) =
-                                    status_targets.iter().find(|(_, rp)| rp == &remote_path)
-                                {
-                                    tracing::info!(
-                                        "Updated Gmail folder '{}' unread count after flag change: {unseen} unread / {total} total",
-                                        remote_path
-                                    );
-                                    let _ = cache.set_folder_counts(fid, total, unseen);
-                                }
+                        .await?;
+
+                        for (remote_path, total, unseen) in updated {
+                            if let Some((fid, _)) =
+                                status_targets.iter().find(|(_, rp)| rp == &remote_path)
+                            {
+                                tracing::info!(
+                                    "Updated folder '{}' unread count after flag change: {unseen} unread / {total} total",
+                                    remote_path
+                                );
+                                imap_status_updates.push((fid.clone(), total, unseen));
                             }
                         }
                     }
+                    IncomingProtocol::Jmap => {
+                        let secret = self.resolve_account_secret(account).await?;
+                        jmap::update_message_flags(
+                            account,
+                            &secret,
+                            &env.remote_uid,
+                            flags,
+                            cfg.security.strict_tls,
+                        )
+                        .await?;
+                    }
+                    IncomingProtocol::Pop3 => {
+                        // POP3 has no server-side read/star flags; local cache only.
+                    }
                 }
             }
+        }
+
+        cache.update_flags(message_id, flags)?;
+        for (fid, total, unseen) in imap_status_updates {
+            let _ = cache.set_folder_counts(&fid, total, unseen);
         }
         Ok(())
     }
@@ -682,19 +831,248 @@ impl MailService {
             .move_message(message_id, target_folder_id)
     }
 
-    pub async fn delete_message(&self, message_id: &str) -> Result<()> {
+    /// Commits a message deletion (move to Trash, or permanent delete if already in Trash)
+    /// to the remote server FIRST (IMAP/JMAP/POP3), then updates the local encrypted cache
+    /// and folder unread/total counts.
+    ///
+    /// Returns `Ok(true)` if moved to Trash, `Ok(false)` if permanently deleted.
+    pub async fn delete_message(&self, message_id: &str) -> Result<bool> {
         let cache = self.require_cache()?;
-        if let Some((env, _, _)) = cache.get_message(message_id)? {
-            let folders = cache.list_folders(&env.account_id)?;
-            let trash = folders.iter().find(|f| f.role == FolderRole::Trash);
-            if let Some(trash_folder) = trash {
-                if env.folder_id != trash_folder.id {
-                    cache.move_message(message_id, &trash_folder.id)?;
-                    return Ok(());
+        let Some((env, _, _)) = cache.get_message(message_id)? else {
+            return Ok(false);
+        };
+
+        let folders = cache.list_folders(&env.account_id)?;
+        let trash_folder = folders
+            .iter()
+            .find(|f| f.role == FolderRole::Trash && f.selectable)
+            .or_else(|| folders.iter().find(|f| f.role == FolderRole::Trash))
+            .cloned();
+        let in_trash = trash_folder
+            .as_ref()
+            .map(|t| t.id == env.folder_id)
+            .unwrap_or(false);
+
+        let cfg = self.config_snapshot();
+        let Some(account) = cfg.find_account(&env.account_id).cloned() else {
+            // Local welcome/offline account
+            if let Some(trash) = trash_folder {
+                if !in_trash {
+                    cache.move_message(message_id, &trash.id)?;
+                    return Ok(true);
                 }
             }
+            cache.delete_message(message_id)?;
+            return Ok(false);
+        };
+
+        match account.incoming_protocol {
+            IncomingProtocol::Imap => {
+                let secret = self.resolve_account_secret(&account).await?;
+                let remote_folder = folders
+                    .iter()
+                    .find(|f| f.id == env.folder_id)
+                    .map(|f| f.remote_path.clone())
+                    .unwrap_or_else(|| "INBOX".to_string());
+                let trash_remote_path = if !in_trash {
+                    trash_folder.as_ref().map(|t| t.remote_path.as_str())
+                } else {
+                    None
+                };
+
+                let is_gmail = Self::is_gmail_account(&account, &folders);
+                let mut status_targets: Vec<(String, String)> = Vec::new();
+                status_targets.push((env.folder_id.clone(), remote_folder.clone()));
+                if let Some(ref tf) = trash_folder {
+                    if tf.selectable && tf.remote_path != remote_folder {
+                        status_targets.push((tf.id.clone(), tf.remote_path.clone()));
+                    }
+                }
+                if is_gmail {
+                    for f in &folders {
+                        if !f.selectable {
+                            continue;
+                        }
+                        let is_all_mail = f.role == FolderRole::Archive
+                            || f.remote_path.to_ascii_lowercase().contains("all mail")
+                            || f.remote_path.to_ascii_lowercase().contains("todos");
+                        let is_inbox = f.role == FolderRole::Inbox;
+                        if (is_all_mail || is_inbox)
+                            && !status_targets.iter().any(|(_, rp)| rp == &f.remote_path)
+                        {
+                            status_targets.push((f.id.clone(), f.remote_path.clone()));
+                        }
+                    }
+                }
+                let remote_status_paths: Vec<String> =
+                    status_targets.iter().map(|(_, rp)| rp.clone()).collect();
+
+                let updated_counts = imap::delete_or_trash_message_and_check_status(
+                    &account,
+                    &secret,
+                    &remote_folder,
+                    &env.remote_uid,
+                    trash_remote_path,
+                    &remote_status_paths,
+                    cfg.security.strict_tls,
+                )
+                .await?;
+
+                cache.delete_message_and_siblings(
+                    message_id,
+                    is_gmail && !in_trash,
+                    trash_folder.as_ref().map(|t| t.id.as_str()),
+                )?;
+
+                for (remote_path, total, unseen) in updated_counts {
+                    if let Some((fid, _)) =
+                        status_targets.iter().find(|(_, rp)| rp == &remote_path)
+                    {
+                        let _ = cache.set_folder_counts(fid, total, unseen);
+                    }
+                }
+                Ok(trash_remote_path.is_some())
+            }
+            IncomingProtocol::Jmap => {
+                let secret = self.resolve_account_secret(&account).await?;
+                let trash_remote_id = if !in_trash {
+                    trash_folder.as_ref().map(|t| t.remote_path.as_str())
+                } else {
+                    None
+                };
+                jmap::delete_or_trash_message(
+                    &account,
+                    &secret,
+                    &env.remote_uid,
+                    trash_remote_id,
+                    cfg.security.strict_tls,
+                )
+                .await?;
+                cache.delete_message(message_id)?;
+                Ok(trash_remote_id.is_some())
+            }
+            IncomingProtocol::Pop3 => {
+                if !in_trash {
+                    if !account.pop3_leave_on_server {
+                        let secret = self.resolve_account_secret(&account).await?;
+                        pop3::delete_message_by_uidl(
+                            &account,
+                            &secret,
+                            &env.remote_uid,
+                            cfg.security.strict_tls,
+                        )
+                        .await?;
+                    }
+                    if let Some(trash) = trash_folder {
+                        cache.move_message(message_id, &trash.id)?;
+                        return Ok(true);
+                    }
+                }
+                let secret = self.resolve_account_secret(&account).await?;
+                pop3::delete_message_by_uidl(
+                    &account,
+                    &secret,
+                    &env.remote_uid,
+                    cfg.security.strict_tls,
+                )
+                .await?;
+                cache.delete_message(message_id)?;
+                Ok(false)
+            }
         }
-        cache.delete_message(message_id)
+    }
+
+    /// Permanently empties the account's Trash folder on the remote server (IMAP/JMAP/POP3)
+    /// and clears all locally cached Trash messages. Returns the number of removed messages.
+    pub async fn empty_trash(&self, account_id: &str) -> Result<usize> {
+        let cache = self.require_cache()?;
+        let folders = cache.list_folders(account_id)?;
+        let Some(trash_folder) = folders
+            .iter()
+            .find(|f| f.role == FolderRole::Trash && f.selectable)
+            .or_else(|| folders.iter().find(|f| f.role == FolderRole::Trash))
+            .cloned()
+        else {
+            return Ok(0);
+        };
+
+        let cfg = self.config_snapshot();
+        let Some(account) = cfg.find_account(account_id).cloned() else {
+            // Local welcome/offline account
+            return cache.clear_folder_messages(&trash_folder.id);
+        };
+
+        let remote_removed = match account.incoming_protocol {
+            IncomingProtocol::Imap => {
+                let secret = self.resolve_account_secret(&account).await?;
+                let mut status_targets: Vec<(String, String)> = Vec::new();
+                status_targets.push((trash_folder.id.clone(), trash_folder.remote_path.clone()));
+                if Self::is_gmail_account(&account, &folders) {
+                    for f in &folders {
+                        if !f.selectable {
+                            continue;
+                        }
+                        let is_all_mail = f.role == FolderRole::Archive
+                            || f.remote_path.to_ascii_lowercase().contains("all mail")
+                            || f.remote_path.to_ascii_lowercase().contains("todos");
+                        if is_all_mail && !status_targets.iter().any(|(_, rp)| rp == &f.remote_path)
+                        {
+                            status_targets.push((f.id.clone(), f.remote_path.clone()));
+                        }
+                    }
+                }
+                let remote_status_paths: Vec<String> =
+                    status_targets.iter().map(|(_, rp)| rp.clone()).collect();
+
+                let (removed, updated_counts) = imap::empty_folder_and_check_status(
+                    &account,
+                    &secret,
+                    &trash_folder.remote_path,
+                    &remote_status_paths,
+                    cfg.security.strict_tls,
+                )
+                .await?;
+
+                let local_removed = cache.clear_folder_messages(&trash_folder.id)?;
+                for (remote_path, total, unseen) in updated_counts {
+                    if let Some((fid, _)) =
+                        status_targets.iter().find(|(_, rp)| rp == &remote_path)
+                    {
+                        let _ = cache.set_folder_counts(fid, total, unseen);
+                    }
+                }
+                return Ok((removed as usize).max(local_removed));
+            }
+            IncomingProtocol::Jmap => {
+                let secret = self.resolve_account_secret(&account).await?;
+                jmap::empty_mailbox(
+                    &account,
+                    &secret,
+                    &trash_folder.remote_path,
+                    cfg.security.strict_tls,
+                )
+                .await?
+            }
+            IncomingProtocol::Pop3 => {
+                let uidls = cache.list_folder_remote_uids(&trash_folder.id)?;
+                if !uidls.is_empty() {
+                    let secret = self.resolve_account_secret(&account).await?;
+                    pop3::delete_messages_by_uidls(
+                        &account,
+                        &secret,
+                        &uidls,
+                        cfg.security.strict_tls,
+                    )
+                    .await?
+                } else {
+                    0
+                }
+            }
+        };
+
+        let local_removed = cache.clear_folder_messages(&trash_folder.id)?;
+        let _ = cache.set_folder_counts(&trash_folder.id, 0, 0);
+        Ok(remote_removed.max(local_removed))
     }
 
     /// Saves a cached attachment to `dest_dir` using a sanitized filename.
@@ -748,6 +1126,8 @@ impl MailService {
                 pop3_leave_on_server: true,
                 sync_sent_folder: true,
                 enabled: true,
+                notifications_enabled: true,
+                aliases: Vec::new(),
             });
 
         let orig = match original_message_id {
@@ -923,6 +1303,18 @@ impl MailService {
         let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
         cfg.composer = composer;
         cfg.save(&self.paths)
+    }
+
+    pub fn update_shortcuts(&self, shortcuts: crate::config::ShortcutsConfig) -> Result<crate::config::ShortcutsConfig> {
+        let clean = shortcuts.normalized();
+        let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+        cfg.shortcuts = clean.clone();
+        cfg.save(&self.paths)?;
+        Ok(clean)
+    }
+
+    pub fn reset_shortcuts(&self) -> Result<crate::config::ShortcutsConfig> {
+        self.update_shortcuts(crate::config::ShortcutsConfig::default())
     }
 
     // --- Themes & Workspace Layouts ---
@@ -1105,6 +1497,8 @@ mod tests {
             pop3_leave_on_server: true,
             sync_sent_folder: true,
             enabled: true,
+            notifications_enabled: true,
+            aliases: Vec::new(),
         };
         let saved = svc
             .add_or_update_account(acct, Some("TOP_SECRET_PASSWORD_123"))
@@ -1152,6 +1546,26 @@ mod tests {
         let cfg_text = std::fs::read_to_string(&svc.paths().config_file).unwrap();
         assert!(!cfg_text.contains("SUPER_SECRET_ACCESS_TOKEN"));
         assert!(!cfg_text.contains("SUPER_SECRET_REFRESH"));
+
+        // Per-account and global notification preferences.
+        assert!(svc.should_notify_for_account(&saved.id));
+        svc.set_account_notifications_enabled(&saved.id, false)
+            .unwrap();
+        assert!(!svc.should_notify_for_account(&saved.id));
+        assert!(svc.config_snapshot().appearance.notifications_enabled);
+
+        svc.set_all_notifications_enabled(false).unwrap();
+        assert!(!svc.config_snapshot().appearance.notifications_enabled);
+        assert!(!svc.should_notify_for_account(&saved.id));
+
+        // Re-enabling a single account re-enables global notifications too.
+        svc.set_account_notifications_enabled(&saved.id, true)
+            .unwrap();
+        assert!(svc.config_snapshot().appearance.notifications_enabled);
+        assert!(svc.should_notify_for_account(&saved.id));
+
+        svc.set_all_notifications_enabled(true).unwrap();
+        assert!(svc.should_notify_for_account(&saved.id));
     }
 
     #[test]

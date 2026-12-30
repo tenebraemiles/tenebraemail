@@ -12,9 +12,11 @@ Rectangle {
     property bool sidebarOpen: true
     property string currentAccountEmail: ""
     property string currentFolderRole: ""
+    property int currentFolderTotalCount: 0
 
     signal messageActivated()
     signal toggleSidebarRequested()
+    signal emptyTrashRequested()
     signal columnWidthsChanged(int correspWidth, int dateWidth, int sizeWidth)
 
     property string activeFilter: "all" // all, unread, starred, attachments
@@ -118,6 +120,27 @@ Rectangle {
     function singleLineText(str) {
         if (!str) return ""
         return String(str).replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim()
+    }
+
+    function focusSearchField() {
+        searchField.forceActiveFocus()
+        searchField.selectAll()
+    }
+
+    function selectRelativeMessage(delta) {
+        var list = filteredMessages
+        if (!list || list.length === 0) return
+        var curIdx = -1
+        for (var i = 0; i < list.length; i++) {
+            if (list[i].id === controller.selectedMessageId) {
+                curIdx = i
+                break
+            }
+        }
+        var nextIdx = curIdx < 0 ? (delta > 0 ? 0 : list.length - 1) : (curIdx + delta)
+        nextIdx = Math.max(0, Math.min(list.length - 1, nextIdx))
+        listView.positionViewAtIndex(nextIdx, ListView.Contain)
+        controller.selectMessage(list[nextIdx].id, false)
     }
 
     function toggleSort(key) {
@@ -288,21 +311,6 @@ Rectangle {
                     placeholderText: "Search encrypted cache…"
                     onTextChanged: controller.searchMessages(text)
                 }
-                Controls.Button {
-                    text: pane.width >= 420 ? (controller.isSyncing ? "Checking…" : "Get Messages") : ""
-                    icon.name: "mail-receive"
-                    enabled: !controller.isSyncing
-                    Controls.ToolTip.text: "Get New Messages (F5)"
-                    Controls.ToolTip.visible: hovered
-                    onClicked: controller.syncCurrentAccount()
-                    Controls.BusyIndicator {
-                        anchors.centerIn: parent
-                        width: 18
-                        height: 18
-                        running: controller.isSyncing
-                        visible: controller.isSyncing && pane.width < 420
-                    }
-                }
             }
 
             // Filter Pills
@@ -337,6 +345,52 @@ Rectangle {
         }
 
         Kirigami.Separator { Layout.fillWidth: true }
+
+        // Trash Folder Banner with Empty Trash action
+        Rectangle {
+            visible: pane.currentFolderRole === "trash"
+            Layout.fillWidth: true
+            implicitHeight: trashBarRow.implicitHeight + 12
+            color: Qt.rgba(Kirigami.Theme.negativeTextColor.r, Kirigami.Theme.negativeTextColor.g, Kirigami.Theme.negativeTextColor.b, 0.08)
+
+            RowLayout {
+                id: trashBarRow
+                anchors.fill: parent
+                anchors.leftMargin: 10
+                anchors.rightMargin: 10
+                spacing: Kirigami.Units.smallSpacing
+
+                Kirigami.Icon {
+                    source: "user-trash"
+                    Layout.preferredWidth: 16
+                    Layout.preferredHeight: 16
+                }
+
+                Controls.Label {
+                    Layout.fillWidth: true
+                    text: (pane.messages.length > 0 || pane.currentFolderTotalCount > 0)
+                          ? "Messages in Trash can be permanently removed."
+                          : "Trash is empty."
+                    font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
+                    elide: Text.ElideRight
+                    opacity: 0.85
+                }
+
+                Controls.Button {
+                    text: "Empty Trash…"
+                    icon.name: "trash-empty"
+                    implicitHeight: 26
+                    enabled: pane.messages.length > 0 || pane.currentFolderTotalCount > 0
+                    font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
+                    onClicked: pane.emptyTrashRequested()
+                }
+            }
+        }
+
+        Kirigami.Separator {
+            visible: pane.currentFolderRole === "trash"
+            Layout.fillWidth: true
+        }
 
         // Traditional Table Column Header Bar (Horizontal Split & Compact modes)
         Rectangle {

@@ -282,37 +282,98 @@ pub async fn fetch_folder_messages(
     Ok(msgs)
 }
 
-/// Reuses a single TLS IMAP session to list remote folders, sync primary folders
-/// (Inbox, Sent, Drafts), and query authoritative `STATUS (MESSAGES UNSEEN)` counts
-/// for Inbox and Gmail's All Mail / Archive folder.
+/// Reuses a single TLS IMAP session to list remote folders, query authoritative
+/// `STATUS (MESSAGES UNSEEN UIDNEXT)` across **all** selectable folders (skipping
+/// `SELECT`/`FETCH` for folders with no new UIDs), and fetch new messages for every
+/// folder that has unread/new items.
+///
+/// Returns `(folders, newly_fetched_messages, authoritative_status_counts)` where each
+/// status tuple is `(folder_id, total_messages, unseen_messages)`.
 pub async fn sync_account_single_session<F>(
     account: &AccountConfig,
     secret: &str,
     max_fetch_per_folder: usize,
     strict_tls: bool,
     mut highest_uid_for_folder: F,
-) -> Result<(Vec<Folder>, Vec<ParsedEmail>)>
+) -> Result<(Vec<Folder>, Vec<ParsedEmail>, Vec<(String, u32, u32)>)>
 where
     F: FnMut(&str) -> u32,
 {
     let mut session = connect_imap(account, secret, strict_tls).await?;
     let mut folders = list_folders_on_session(&mut session, account).await?;
 
-    let mut all_msgs = Vec::new();
-    let mut last_selected: Option<String> = None;
-    for folder in folders.iter().filter(|f| {
-        f.selectable
-            && matches!(
-                f.role,
-                FolderRole::Inbox | FolderRole::Sent | FolderRole::Drafts
-            )
-    }) {
+    // Pass 1 (no mailbox selected — RFC 3501 compliant):
+    // Fast STATUS check across EVERY selectable folder to refresh server unread counts
+    // and determine which folders actually have new messages to fetch.
+    let mut folders_to_fetch: Vec<(usize, u32, usize)> = Vec::new();
+    let mut status_counts: Vec<(String, u32, u32)> = Vec::new();
+
+    for (idx, folder) in folders.iter_mut().enumerate() {
+        if !folder.selectable {
+            continue;
+        }
         let since_uid = highest_uid_for_folder(&folder.id);
-        match fetch_folder_on_session(&mut session, account, folder, since_uid, max_fetch_per_folder)
+        let is_primary = matches!(
+            folder.role,
+            FolderRole::Inbox | FolderRole::Sent | FolderRole::Drafts
+        );
+        let fetch_limit = if is_primary {
+            max_fetch_per_folder
+        } else {
+            max_fetch_per_folder.min(25)
+        };
+
+        match session
+            .status(&folder.remote_path, "(MESSAGES UNSEEN UIDNEXT)")
             .await
         {
+            Ok(mbox) => {
+                folder.total_count = mbox.exists;
+                if let Some(unseen) = mbox.unseen {
+                    folder.unread_count = unseen;
+                    status_counts.push((folder.id.clone(), mbox.exists, unseen));
+                }
+                let has_new_uids = if mbox.exists == 0 {
+                    false
+                } else if since_uid == 0 {
+                    true
+                } else if let Some(uid_next) = mbox.uid_next {
+                    uid_next > since_uid.saturating_add(1)
+                } else {
+                    true
+                };
+                if has_new_uids {
+                    folders_to_fetch.push((idx, since_uid, fetch_limit));
+                }
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "STATUS failed for IMAP folder '{}', will attempt direct sync: {e}",
+                    folder.remote_path
+                );
+                // Fall back to direct SELECT/FETCH if STATUS isn't supported for this folder.
+                folders_to_fetch.push((idx, since_uid, fetch_limit));
+            }
+        }
+    }
+
+    // Pass 2: Fetch new messages from every folder that has new UIDs (prioritizing Inbox first).
+    folders_to_fetch.sort_by_key(|(idx, _, _)| match folders[*idx].role {
+        FolderRole::Inbox => 0u8,
+        FolderRole::Sent => 1,
+        FolderRole::Drafts => 2,
+        FolderRole::Important | FolderRole::Starred => 3,
+        FolderRole::Custom => 4,
+        FolderRole::Archive => 5,
+        FolderRole::Junk => 6,
+        FolderRole::Trash => 7,
+    });
+
+    let mut all_msgs = Vec::new();
+    for (idx, since_uid, fetch_limit) in folders_to_fetch {
+        let folder = &folders[idx];
+        match fetch_folder_on_session(&mut session, account, folder, since_uid, fetch_limit).await {
             Ok(mut msgs) => {
-                last_selected = Some(folder.remote_path.clone());
                 all_msgs.append(&mut msgs);
             }
             Err(e) => {
@@ -324,25 +385,65 @@ where
         }
     }
 
-    // Query authoritative server UNSEEN counts for All Mail / Archive (and Inbox if not currently selected).
-    for folder in folders.iter_mut() {
-        if !folder.selectable {
-            continue;
+    let _ = session.logout().await;
+    Ok((folders, all_msgs, status_counts))
+}
+
+/// Permanently expunges a `\Deleted` message on the currently selected mailbox,
+/// preferring RFC 4315 `UID EXPUNGE` and falling back to `EXPUNGE`.
+async fn expunge_uid_on_session(session: &mut ImapTlsSession, remote_uid: &str) -> Result<()> {
+    let uid_expunge_done = {
+        match session.uid_expunge(remote_uid).await {
+            Ok(stream) => {
+                let _: Vec<_> = stream.try_collect().await.map_err(|e| {
+                    MailError::Imap(format!("Reading UID EXPUNGE stream failed: {e}"))
+                })?;
+                true
+            }
+            Err(_) => false,
         }
-        if matches!(folder.role, FolderRole::Archive | FolderRole::Inbox)
-            && last_selected.as_deref() != Some(folder.remote_path.as_str())
-        {
-            if let Ok(mbox) = session.status(&folder.remote_path, "(MESSAGES UNSEEN)").await {
-                folder.total_count = mbox.exists;
-                if let Some(unseen) = mbox.unseen {
-                    folder.unread_count = unseen;
-                }
+    };
+    if uid_expunge_done {
+        return Ok(());
+    }
+    let stream = session
+        .expunge()
+        .await
+        .map_err(|e| MailError::Imap(format!("EXPUNGE failed: {e}")))?;
+    let _: Vec<_> = stream
+        .try_collect()
+        .await
+        .map_err(|e| MailError::Imap(format!("Reading EXPUNGE stream failed: {e}")))?;
+    Ok(())
+}
+
+/// Queries authoritative `(MESSAGES, UNSEEN)` counts for `status_folders` on an active IMAP session.
+async fn collect_status_counts_on_session(
+    session: &mut ImapTlsSession,
+    selected_folder: &str,
+    status_folders: &[String],
+) -> Vec<(String, u32, u32)> {
+    let mut updated_counts = Vec::new();
+    for target in status_folders {
+        if target == selected_folder {
+            // RFC 3501: avoid STATUS on the currently selected mailbox; query via UID SEARCH instead.
+            if let (Ok(all_uids), Ok(unseen_uids)) = (
+                session.uid_search("ALL").await,
+                session.uid_search("UNSEEN").await,
+            ) {
+                updated_counts.push((
+                    target.clone(),
+                    all_uids.len() as u32,
+                    unseen_uids.len() as u32,
+                ));
+            }
+        } else if let Ok(mbox) = session.status(target, "(MESSAGES UNSEEN)").await {
+            if let Some(unseen) = mbox.unseen {
+                updated_counts.push((target.clone(), mbox.exists, unseen));
             }
         }
     }
-
-    let _ = session.logout().await;
-    Ok((folders, all_msgs))
+    updated_counts
 }
 
 /// Updates `\Seen` / `\Flagged` / `\Deleted` flags on a remote IMAP message and
@@ -358,10 +459,10 @@ pub async fn update_remote_flags_and_check_status(
     strict_tls: bool,
 ) -> Result<Vec<(String, u32, u32)>> {
     let mut session = connect_imap(account, secret, strict_tls).await?;
-    let selected_mbox = session
+    session
         .select(remote_folder)
         .await
-        .map_err(|e| MailError::Imap(format!("SELECT failed: {e}")))?;
+        .map_err(|e| MailError::Imap(format!("SELECT '{remote_folder}' failed: {e}")))?;
 
     let mut flag_tokens = Vec::new();
     if flags.seen {
@@ -381,32 +482,122 @@ pub async fn update_remote_flags_and_check_status(
         .uid_store(remote_uid, &query)
         .await
         .map_err(|e| MailError::Imap(format!("UID STORE failed: {e}")))?;
-    let _: Vec<_> = stream.try_collect().await.unwrap_or_default();
+    let _: Vec<_> = stream
+        .try_collect()
+        .await
+        .map_err(|e| MailError::Imap(format!("Reading UID STORE response failed: {e}")))?;
 
     if flags.deleted {
-        let _ = session.expunge().await;
+        expunge_uid_on_session(&mut session, remote_uid).await?;
     }
 
-    let mut updated_counts = Vec::new();
-    for target in status_folders {
-        if target == remote_folder {
-            // RFC 3501: query UNSEEN on currently selected mailbox via UID SEARCH UNSEEN.
-            if let Ok(unseen_uids) = session.uid_search("UNSEEN").await {
-                updated_counts.push((
-                    target.clone(),
-                    selected_mbox.exists,
-                    unseen_uids.len() as u32,
-                ));
-            }
-        } else if let Ok(mbox) = session.status(target, "(MESSAGES UNSEEN)").await {
-            if let Some(unseen) = mbox.unseen {
-                updated_counts.push((target.clone(), mbox.exists, unseen));
-            }
-        }
-    }
+    let updated_counts =
+        collect_status_counts_on_session(&mut session, remote_folder, status_folders).await;
 
     let _ = session.logout().await;
     Ok(updated_counts)
+}
+
+/// Moves an IMAP message to `trash_remote_folder` (using RFC 6851 `UID MOVE` with
+/// `UID COPY` + `\Deleted` + `EXPUNGE` fallback), or permanently deletes & expunges it
+/// when `trash_remote_folder` is `None` or equals `remote_folder`.
+pub async fn delete_or_trash_message_and_check_status(
+    account: &AccountConfig,
+    secret: &str,
+    remote_folder: &str,
+    remote_uid: &str,
+    trash_remote_folder: Option<&str>,
+    status_folders: &[String],
+    strict_tls: bool,
+) -> Result<Vec<(String, u32, u32)>> {
+    let mut session = connect_imap(account, secret, strict_tls).await?;
+    session
+        .select(remote_folder)
+        .await
+        .map_err(|e| MailError::Imap(format!("SELECT '{remote_folder}' failed: {e}")))?;
+
+    let move_to_trash = trash_remote_folder.filter(|t| !t.is_empty() && *t != remote_folder);
+
+    if let Some(trash_path) = move_to_trash {
+        // Prefer atomic RFC 6851 UID MOVE (supported by Gmail, Microsoft 365, Fastmail, Dovecot).
+        if let Err(mv_err) = session.uid_mv(remote_uid, trash_path).await {
+            tracing::debug!(
+                "UID MOVE to '{trash_path}' failed ({mv_err}); falling back to UID COPY + EXPUNGE"
+            );
+            session
+                .uid_copy(remote_uid, trash_path)
+                .await
+                .map_err(|e| MailError::Imap(format!("UID COPY to '{trash_path}' failed: {e}")))?;
+            let stream = session
+                .uid_store(remote_uid, "+FLAGS.SILENT (\\Deleted)")
+                .await
+                .map_err(|e| MailError::Imap(format!("UID STORE \\Deleted failed: {e}")))?;
+            let _: Vec<_> = stream
+                .try_collect()
+                .await
+                .map_err(|e| MailError::Imap(format!("Reading UID STORE response failed: {e}")))?;
+            expunge_uid_on_session(&mut session, remote_uid).await?;
+        }
+    } else {
+        // Already in Trash or no Trash mailbox exists: permanently delete and expunge.
+        let stream = session
+            .uid_store(remote_uid, "+FLAGS.SILENT (\\Deleted)")
+            .await
+            .map_err(|e| MailError::Imap(format!("UID STORE \\Deleted failed: {e}")))?;
+        let _: Vec<_> = stream
+            .try_collect()
+            .await
+            .map_err(|e| MailError::Imap(format!("Reading UID STORE response failed: {e}")))?;
+        expunge_uid_on_session(&mut session, remote_uid).await?;
+    }
+
+    let updated_counts =
+        collect_status_counts_on_session(&mut session, remote_folder, status_folders).await;
+
+    let _ = session.logout().await;
+    Ok(updated_counts)
+}
+
+/// Permanently deletes and expunges every message in `remote_folder` (e.g. Trash).
+pub async fn empty_folder_and_check_status(
+    account: &AccountConfig,
+    secret: &str,
+    remote_folder: &str,
+    status_folders: &[String],
+    strict_tls: bool,
+) -> Result<(u32, Vec<(String, u32, u32)>)> {
+    let mut session = connect_imap(account, secret, strict_tls).await?;
+    let mailbox = session
+        .select(remote_folder)
+        .await
+        .map_err(|e| MailError::Imap(format!("SELECT '{remote_folder}' failed: {e}")))?;
+
+    let removed = mailbox.exists;
+    if removed > 0 {
+        let stream = session
+            .store("1:*", "+FLAGS.SILENT (\\Deleted)")
+            .await
+            .map_err(|e| MailError::Imap(format!("STORE 1:* \\Deleted failed: {e}")))?;
+        let _: Vec<_> = stream
+            .try_collect()
+            .await
+            .map_err(|e| MailError::Imap(format!("Reading STORE response failed: {e}")))?;
+
+        let exp_stream = session
+            .expunge()
+            .await
+            .map_err(|e| MailError::Imap(format!("EXPUNGE failed: {e}")))?;
+        let _: Vec<_> = exp_stream
+            .try_collect()
+            .await
+            .map_err(|e| MailError::Imap(format!("Reading EXPUNGE stream failed: {e}")))?;
+    }
+
+    let updated_counts =
+        collect_status_counts_on_session(&mut session, remote_folder, status_folders).await;
+
+    let _ = session.logout().await;
+    Ok((removed, updated_counts))
 }
 
 /// Appends an outgoing RFC 5322 message to a remote IMAP folder (e.g. Sent or Drafts).
