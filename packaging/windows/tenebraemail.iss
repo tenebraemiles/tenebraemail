@@ -1,6 +1,6 @@
 ; Inno Setup script for the Windows 11 installer. Built by scripts/package-windows.ps1, which
 ; passes the version and the folder with the deployed application:
-;     ISCC /DAppVersion=0.4.0 /DDistDir=..\..\target\dist\tenebraemail /O<output> tenebraemail.iss
+;     ISCC /DAppVersion=0.4.1 /DDistDir=..\..\target\dist\tenebraemail /O<output> tenebraemail.iss
 ; Installs for the current user or for everyone (the installer asks), adds a Start menu entry,
 ; and registers the AppUserModelId so Windows notifications show the app's name and icon.
 
@@ -29,7 +29,7 @@ MinVersion=10.0.22000
 LicenseFile=..\..\LICENSE
 SetupIconFile=..\..\data\tenebraemail.ico
 UninstallDisplayIcon={app}\tenebraemail.exe
-OutputBaseFilename=tenebraemail-{#AppVersion}-windows-x64-setup
+OutputBaseFilename=tenebraemail-{#AppVersion}-windows11-x64-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern

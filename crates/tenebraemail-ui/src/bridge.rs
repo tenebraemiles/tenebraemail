@@ -1456,7 +1456,6 @@ impl qobject::MailController {
         self.as_mut().set_search_query(QString::from(""));
         self.as_mut().set_selected_folder_id(QString::from(""));
         self.as_mut().set_selected_message_id(QString::from(""));
-        self.as_mut().set_current_message_json(QString::from(""));
 
         // Perform cache reads, decryption, and HTML sanitization off the Qt UI thread so
         // switching accounts never freezes the GUI even while another account is syncing.
@@ -1482,10 +1481,7 @@ impl qobject::MailController {
                 let has_more = compute_has_more(&svc, &acct, &next_folder, raw_count);
                 apply_pending_message_overlays(&mut msgs, &snap);
 
-                let folders_json = serde_json::to_string(&folders).unwrap_or_else(|_| "[]".into());
-                let msgs_json = serde_json::to_string(&msgs).unwrap_or_else(|_| "[]".into());
-
-                let first_detail = if let Some(first) = msgs.first() {
+                let first_detail = if let Some(first) = msgs.first_mut() {
                     if let Ok(Some(mut detail)) = svc.get_message_detail(&first.id, false) {
                         let db_seen = detail.envelope.flags.seen;
                         if let Some((_, _, ov)) = snap.pending_flag_overrides.get(&first.id) {
@@ -1494,6 +1490,10 @@ impl qobject::MailController {
                         let was_unread = !detail.envelope.flags.seen;
                         if was_unread {
                             detail.envelope.flags.seen = true;
+                            first.flags.seen = true;
+                            if let Some(f) = folders.iter_mut().find(|f| f.id == next_folder) {
+                                f.unread_count = f.unread_count.saturating_sub(1);
+                            }
                         }
                         let detail_json =
                             serde_json::to_string(&detail).unwrap_or_else(|_| String::new());
@@ -1512,6 +1512,9 @@ impl qobject::MailController {
                 } else {
                     None
                 };
+
+                let folders_json = serde_json::to_string(&folders).unwrap_or_else(|_| "[]".into());
+                let msgs_json = serde_json::to_string(&msgs).unwrap_or_else(|_| "[]".into());
 
                 Ok::<_, tenebraemail_core::MailError>((
                     folders_json,
@@ -1557,7 +1560,7 @@ impl qobject::MailController {
                                     "Marking \"{}\" as read",
                                     truncate_label(&subj, 36)
                                 );
-                                qobj.as_mut().enqueue_action(
+                                qobj.as_mut().enqueue_action_with_reload(
                                     PendingActionKind::SetMessageFlags {
                                         message_id: fid,
                                         folder_id,
@@ -1566,6 +1569,7 @@ impl qobject::MailController {
                                         label,
                                         notify_on_success: false,
                                     },
+                                    false,
                                 );
                             }
                         } else {
@@ -1688,7 +1692,7 @@ impl qobject::MailController {
                                     "Marking \"{}\" as read",
                                     truncate_label(&subj, 36)
                                 );
-                                qobj.as_mut().enqueue_action(
+                                qobj.as_mut().enqueue_action_with_reload(
                                     PendingActionKind::SetMessageFlags {
                                         message_id: fid,
                                         folder_id,
@@ -1697,6 +1701,7 @@ impl qobject::MailController {
                                         label,
                                         notify_on_success: false,
                                     },
+                                    false,
                                 );
                             }
                         } else {
@@ -2805,11 +2810,20 @@ impl qobject::MailController {
         }
     }
 
-    fn enqueue_action(mut self: Pin<&mut Self>, action: PendingActionKind) {
-        let skip_folder_reload = matches!(
-            action,
-            PendingActionKind::SaveDraftRemote { .. } | PendingActionKind::SendDraft { .. }
-        );
+    fn enqueue_action(self: Pin<&mut Self>, action: PendingActionKind) {
+        self.enqueue_action_with_reload(action, true);
+    }
+
+    fn enqueue_action_with_reload(
+        mut self: Pin<&mut Self>,
+        action: PendingActionKind,
+        reload_ui: bool,
+    ) {
+        let skip_folder_reload = !reload_ui
+            || matches!(
+                action,
+                PendingActionKind::SaveDraftRemote { .. } | PendingActionKind::SendDraft { .. }
+            );
         let undo_secs = AppearanceConfig::clamp_undo_delay_secs(
             self.rust().service.config_snapshot().appearance.undo_delay_secs,
         );

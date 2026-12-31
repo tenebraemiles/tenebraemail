@@ -589,66 +589,23 @@ impl MailService {
                 fetched_count += inserted;
             }
             IncomingProtocol::Jmap => {
-                let remote_folders = jmap::list_folders(&account, &secret, strict_tls).await?;
-                {
-                    let cache_w = cache.clone();
-                    let acct_id_w = account.id.clone();
-                    tokio::task::spawn_blocking(move || {
-                        cache_w.sync_remote_folder_list(&acct_id_w, &remote_folders)
-                    })
-                    .await
-                    .map_err(|e| MailError::Cache(format!("Cache write task failed: {e}")))??;
+                let (remote_folders, remote_aliases, all_msgs, status_counts) =
+                    jmap::sync_account_single_session(&account, &secret, max_fetch, strict_tls)
+                        .await?;
+                if !remote_aliases.is_empty() {
+                    let _ = self.merge_discovered_aliases(&account.id, remote_aliases);
                 }
-                // Automatically discover JMAP sender identities / aliases (e.g. Fastmail).
-                match jmap::list_identities(&account, &secret, strict_tls).await {
-                    Ok(remote_aliases) => {
-                        let _ = self.merge_discovered_aliases(&account.id, remote_aliases);
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "JMAP alias discovery failed for {}: {e}",
-                            account.email
-                        );
-                    }
-                }
-                let folders = cache.list_folders(&account.id)?;
-                for folder in folders.iter().filter(|f| f.selectable) {
-                    let folder_limit = if matches!(
-                        folder.role,
-                        FolderRole::Inbox | FolderRole::Sent | FolderRole::Drafts
-                    ) {
-                        max_fetch
-                    } else {
-                        max_fetch.min(25)
-                    };
-                    match jmap::fetch_folder_messages(
-                        &account,
-                        &secret,
-                        folder,
-                        folder_limit,
-                        strict_tls,
-                    )
-                    .await
-                    {
-                        Ok(msgs) => {
-                            let cache_w = cache.clone();
-                            let inserted = tokio::task::spawn_blocking(move || {
-                                cache_w.upsert_messages_batch(&msgs, cache_atts, max_att_bytes)
-                            })
-                            .await
-                            .map_err(|e| {
-                                MailError::Cache(format!("Cache write task failed: {e}"))
-                            })??;
-                            fetched_count += inserted;
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Skipping JMAP folder '{}' during sync: {e}",
-                                folder.remote_path
-                            );
-                        }
-                    }
-                }
+                let cache_w = cache.clone();
+                let acct_id_w = account.id.clone();
+                let inserted = tokio::task::spawn_blocking(move || -> Result<usize> {
+                    cache_w.sync_remote_folder_list(&acct_id_w, &remote_folders)?;
+                    let n = cache_w.upsert_messages_batch(&all_msgs, cache_atts, max_att_bytes)?;
+                    cache_w.set_folder_counts_batch(&status_counts)?;
+                    Ok(n)
+                })
+                .await
+                .map_err(|e| MailError::Cache(format!("Cache write task failed: {e}")))??;
+                fetched_count += inserted;
             }
         }
 

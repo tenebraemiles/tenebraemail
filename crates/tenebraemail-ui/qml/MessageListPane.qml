@@ -1632,7 +1632,8 @@ Rectangle {
             enabled: pane.movableFolders.length > 0
 
             Instantiator {
-                model: pane.movableFolders
+                active: rowContextMenu.visible && pane.visible
+                model: active ? pane.movableFolders : []
                 delegate: Controls.MenuItem {
                     required property var modelData
                     text: (modelData.depth > 0 ? "  ".repeat(modelData.depth) + "↳ " : "") + modelData.name

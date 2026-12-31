@@ -97,19 +97,19 @@ Pre-built packages are published on the [GitHub Releases](https://github.com/ten
   ```bash
   sudo pacman -U tenebraemail-*-x86_64.pkg.tar.zst
   ```
-- **Debian (Trixie / latest stable)** (`tenebraemail_*_debian-trixie_amd64.deb`):
+- **Debian 13 (Trixie)** (`tenebraemail_*_debian-13_amd64.deb`):
   ```bash
-  sudo apt install ./tenebraemail_*_debian-trixie_amd64.deb
+  sudo apt install ./tenebraemail_*_debian-13_amd64.deb
   ```
-- **Ubuntu (latest)** (`tenebraemail_*_ubuntu-*_amd64.deb`):
+- **Ubuntu 26.04** (`tenebraemail_*_ubuntu-26.04_amd64.deb`):
   ```bash
-  sudo apt install ./tenebraemail_*_ubuntu-*_amd64.deb
+  sudo apt install ./tenebraemail_*_ubuntu-26.04_amd64.deb
   ```
-- **Fedora** (`tenebraemail-*.x86_64.rpm`):
+- **Fedora 45** (`tenebraemail-*.fc45.x86_64.rpm`):
   ```bash
-  sudo dnf install ./tenebraemail-*.x86_64.rpm
+  sudo dnf install ./tenebraemail-*.fc45.x86_64.rpm
   ```
-- **Windows 11 Installer** (`tenebraemail-*-windows-x64-setup.exe`):
+- **Windows 11 Installer** (`tenebraemail-*-windows11-x64-setup.exe`):
   Run the installer and follow the setup wizard (supports both per-user and system-wide installation, Start Menu / Desktop shortcuts, and native notifications).
 
 ---
@@ -126,11 +126,11 @@ Pre-built packages are published on the [GitHub Releases](https://github.com/ten
     ```bash
     sudo pacman -S qt6-base qt6-declarative qt6-svg qt6-webengine kirigami kcoreaddons ki18n kiconthemes knotifications kstatusnotifieritem qqc2-desktop-style breeze-icons
     ```
-  - **Debian / Ubuntu (latest)**:
+  - **Debian 13 / Ubuntu 26.04**:
     ```bash
     sudo apt install qt6-base-dev qt6-declarative-dev qt6-svg-dev qt6-webengine-dev libkirigami-dev libkf6coreaddons-dev libkf6i18n-dev libkf6iconthemes-dev libkf6notifications-dev libkf6statusnotifieritem-dev qml6-module-org-kde-desktop breeze-icon-theme
     ```
-  - **Fedora**:
+  - **Fedora 45**:
     ```bash
     sudo dnf install qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg-devel qt6-qtwebengine-devel kf6-kirigami-devel kf6-kcoreaddons-devel kf6-ki18n-devel kf6-kiconthemes-devel kf6-knotifications-devel kf6-kstatusnotifieritem-devel kf6-qqc2-desktop-style breeze-icon-theme
     ```

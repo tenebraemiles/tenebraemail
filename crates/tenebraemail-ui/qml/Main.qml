@@ -1908,13 +1908,12 @@ Kirigami.ApplicationWindow {
         anchors.horizontalCenter: parent ? parent.horizontalCenter : undefined
         anchors.bottom: parent ? parent.bottom : undefined
         anchors.bottomMargin: 24
-        width: Math.min(Math.max(360, undoBannerRow.implicitWidth + 32), root.width - 40)
-        height: undoBannerRow.implicitHeight + 22
+        width: Math.min(Math.max(360, undoBannerCol.implicitWidth + 28), root.width - 40)
+        height: undoBannerCol.implicitHeight + 18
         radius: 8
         color: Kirigami.Theme.alternateBackgroundColor
         border.color: Kirigami.Theme.highlightColor
         border.width: 1
-        clip: true
 
         property int remainingMs: 0
         property int totalMs: 5000
@@ -1967,64 +1966,78 @@ Kirigami.ApplicationWindow {
             }
         }
 
-        RowLayout {
-            id: undoBannerRow
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
+        ColumnLayout {
+            id: undoBannerCol
+            anchors.fill: parent
             anchors.leftMargin: 14
-            anchors.rightMargin: 10
-            spacing: Kirigami.Units.smallSpacing
+            anchors.rightMargin: 12
+            anchors.topMargin: 8
+            anchors.bottomMargin: 8
+            spacing: 6
 
-            Kirigami.Icon {
-                source: "edit-undo"
-                Layout.preferredWidth: 18
-                Layout.preferredHeight: 18
-            }
-
-            Controls.Label {
+            RowLayout {
+                id: undoBannerRow
                 Layout.fillWidth: true
-                text: mailController.undoBannerVisible
-                      ? mailController.undoBannerText
-                      : undoBanner.lastBannerText
-                font.bold: true
-                elide: Text.ElideRight
+                spacing: Kirigami.Units.smallSpacing
+
+                Kirigami.Icon {
+                    source: "edit-undo"
+                    Layout.preferredWidth: 18
+                    Layout.preferredHeight: 18
+                }
+
+                Controls.Label {
+                    Layout.fillWidth: true
+                    text: mailController.undoBannerVisible
+                          ? mailController.undoBannerText
+                          : undoBanner.lastBannerText
+                    font.bold: true
+                    elide: Text.ElideRight
+                }
+
+                Controls.Label {
+                    text: Math.max(1, Math.ceil(undoBanner.remainingMs / 1000)) + "s"
+                    font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
+                    opacity: 0.72
+                }
+
+                Controls.Button {
+                    text: "Undo"
+                    icon.name: "edit-undo"
+                    highlighted: true
+                    enabled: mailController.undoBannerVisible
+                    onClicked: mailController.undoLastAction()
+                }
+
+                Controls.ToolButton {
+                    icon.name: "dialog-close"
+                    implicitWidth: 26
+                    implicitHeight: 26
+                    enabled: mailController.undoBannerVisible
+                    Controls.ToolTip.text: "Dismiss & execute now"
+                    Controls.ToolTip.visible: hovered
+                    onClicked: mailController.flushStagedUndoActionsNow()
+                }
             }
 
-            Controls.Label {
-                text: Math.max(1, Math.ceil(undoBanner.remainingMs / 1000)) + "s"
-                font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
-                opacity: 0.72
-            }
+            // Inset rounded countdown progress bar cleanly inside the banner borders
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: 3
+                radius: 1.5
+                color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.14)
 
-            Controls.Button {
-                text: "Undo"
-                icon.name: "edit-undo"
-                highlighted: true
-                enabled: mailController.undoBannerVisible
-                onClicked: mailController.undoLastAction()
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    radius: 1.5
+                    width: undoBanner.totalMs > 0
+                           ? parent.width * Math.max(0, Math.min(1, undoBanner.remainingMs / undoBanner.totalMs))
+                           : 0
+                    color: Kirigami.Theme.highlightColor
+                }
             }
-
-            Controls.ToolButton {
-                icon.name: "dialog-close"
-                implicitWidth: 26
-                implicitHeight: 26
-                enabled: mailController.undoBannerVisible
-                Controls.ToolTip.text: "Dismiss & execute now"
-                Controls.ToolTip.visible: hovered
-                onClicked: mailController.flushStagedUndoActionsNow()
-            }
-        }
-
-        // Smooth shrinking countdown progress bar along bottom edge
-        Rectangle {
-            anchors.left: parent.left
-            anchors.bottom: parent.bottom
-            height: 3
-            width: undoBanner.totalMs > 0
-                   ? parent.width * Math.max(0, Math.min(1, undoBanner.remainingMs / undoBanner.totalMs))
-                   : 0
-            color: Kirigami.Theme.highlightColor
         }
     }
 

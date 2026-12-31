@@ -268,6 +268,17 @@ pub async fn fetch_folder_messages_page(
 ) -> Result<(Vec<ParsedEmail>, bool)> {
     let client = build_http_client(strict_tls)?;
     let session = discover_session(&client, account, token).await?;
+    fetch_folder_messages_on_session(&client, &session, account, folder, offset, max_fetch).await
+}
+
+async fn fetch_folder_messages_on_session(
+    client: &Client,
+    session: &JmapSessionInfo,
+    account: &AccountConfig,
+    folder: &Folder,
+    offset: usize,
+    max_fetch: usize,
+) -> Result<(Vec<ParsedEmail>, bool)> {
 
     let body = json!({
         "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
@@ -427,6 +438,160 @@ pub async fn fetch_folder_messages_page(
         });
     }
     Ok((out, has_more))
+}
+
+/// Performs a full JMAP account sync (folders, sending identities/aliases, and recent messages)
+/// reusing ONE HTTP client and ONE JMAP session discovery call, returning authoritative
+/// `(folder_id, total_emails, unread_emails)` server counts alongside newly fetched messages.
+pub async fn sync_account_single_session(
+    account: &AccountConfig,
+    token: &str,
+    max_fetch: usize,
+    strict_tls: bool,
+) -> Result<(
+    Vec<Folder>,
+    Vec<AccountAlias>,
+    Vec<ParsedEmail>,
+    Vec<(String, u32, u32)>,
+)> {
+    let client = build_http_client(strict_tls)?;
+    let session = discover_session(&client, account, token).await?;
+
+    // Fetch mailboxes and sending identities together in a single JMAP round-trip.
+    let meta_body = json!({
+        "using": [
+            "urn:ietf:params:jmap:core",
+            "urn:ietf:params:jmap:mail",
+            "urn:ietf:params:jmap:submission"
+        ],
+        "methodCalls": [
+            ["Mailbox/get", { "accountId": session.mail_account_id, "ids": null }, "m0"],
+            ["Identity/get", { "accountId": session.submission_account_id, "ids": null }, "i0"]
+        ]
+    });
+
+    let meta_resp: Value = session
+        .auth
+        .apply(client.post(&session.api_url))
+        .json(&meta_body)
+        .send()
+        .await
+        .map_err(|e| MailError::Jmap(format!("JMAP Mailbox/get + Identity/get failed: {e}")))?
+        .json()
+        .await
+        .map_err(|e| MailError::Jmap(format!("Invalid JMAP metadata response: {e}")))?;
+
+    let mb_list = meta_resp["methodResponses"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|r| r[2].as_str() == Some("m0")))
+        .and_then(|r| r[1]["list"].as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut folders = Vec::with_capacity(mb_list.len());
+    let mut status_counts = Vec::with_capacity(mb_list.len());
+    for item in mb_list {
+        let remote_id = item["id"].as_str().unwrap_or_default().to_string();
+        let name = item["name"].as_str().unwrap_or("Folder").to_string();
+        let role_str = item["role"].as_str().map(str::to_string);
+        let role = FolderRole::from_name_or_attr(
+            &name,
+            &role_str.into_iter().collect::<Vec<_>>(),
+        );
+        let unread_count = item["unreadEmails"].as_u64().unwrap_or(0) as u32;
+        let total_count = item["totalEmails"].as_u64().unwrap_or(0) as u32;
+        let folder_id = format!("{}:{}", account.id, remote_id);
+        status_counts.push((folder_id.clone(), total_count, unread_count));
+
+        folders.push(Folder {
+            id: folder_id,
+            account_id: account.id.clone(),
+            name: name.clone(),
+            remote_path: remote_id,
+            full_path: name,
+            parent_path: None,
+            depth: 0,
+            selectable: true,
+            has_children: false,
+            role,
+            unread_count,
+            total_count,
+            uid_validity: None,
+        });
+    }
+
+    let id_list = meta_resp["methodResponses"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|r| r[2].as_str() == Some("i0")))
+        .and_then(|r| r[1]["list"].as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let primary_lower = account.email.trim().to_ascii_lowercase();
+    let mut aliases = Vec::new();
+    let mut seen_aliases = std::collections::HashSet::new();
+    seen_aliases.insert(primary_lower);
+    for item in id_list {
+        let Some(email) = item["email"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !seen_aliases.insert(email.to_ascii_lowercase()) {
+            continue;
+        }
+        aliases.push(AccountAlias {
+            email: email.to_string(),
+            display_name: item["name"].as_str().unwrap_or("").trim().to_string(),
+            reply_to: item["replyTo"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|r| r["email"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            signature_plain: item["textSignature"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            jmap_identity_id: item["id"].as_str().map(str::to_string),
+        });
+    }
+
+    let mut all_msgs = Vec::new();
+    for folder in folders.iter().filter(|f| f.selectable && f.total_count > 0) {
+        let folder_limit = if matches!(
+            folder.role,
+            FolderRole::Inbox | FolderRole::Sent | FolderRole::Drafts
+        ) {
+            max_fetch
+        } else {
+            max_fetch.min(25)
+        };
+        match fetch_folder_messages_on_session(
+            &client,
+            &session,
+            account,
+            folder,
+            0,
+            folder_limit,
+        )
+        .await
+        {
+            Ok((mut msgs, _)) => all_msgs.append(&mut msgs),
+            Err(e) => {
+                tracing::warn!(
+                    "Skipping JMAP folder '{}' during sync: {e}",
+                    folder.remote_path
+                );
+            }
+        }
+    }
+
+    Ok((folders, aliases, all_msgs, status_counts))
 }
 
 /// Queries JMAP `Identity/get` (`urn:ietf:params:jmap:submission`) to discover all

@@ -404,6 +404,7 @@ Rectangle {
 
         // Sanitized Message Body Viewer (QtWebEngine HTML5 sandboxed renderer + styled Plain/Fallback viewer)
         Rectangle {
+            id: bodyContainer
             Layout.fillWidth: true
             Layout.fillHeight: true
             color: viewer.effectiveBodyBg
@@ -415,14 +416,16 @@ Rectangle {
             Loader {
                 id: htmlWebLoader
                 anchors.fill: parent
-                active: parent.useWebEngineHtml
-                visible: active
+                // Instantiate WebEngineView ONLY for the visible viewer pane and keep it warm
+                // across account/message switches instead of destroying & cold-spawning Chromium.
+                active: viewer.visible && (typeof tenebraeWebEngineEnabled !== "undefined" && tenebraeWebEngineEnabled)
+                visible: active && bodyContainer.useWebEngineHtml
                 source: active ? "qrc:/qt/qml/org/tenebraemail/app/qml/HtmlWebView.qml" : ""
 
                 Binding {
                     target: htmlWebLoader.item
                     property: "htmlContent"
-                    value: (viewer.messageDetail && viewer.messageDetail.html_body_sanitized)
+                    value: (bodyContainer.useWebEngineHtml && viewer.messageDetail && viewer.messageDetail.html_body_sanitized)
                            ? viewer.messageDetail.html_body_sanitized : ""
                     when: htmlWebLoader.status === Loader.Ready
                 }
@@ -455,7 +458,7 @@ Rectangle {
             Controls.ScrollView {
                 id: bodyScrollView
                 anchors.fill: parent
-                visible: !parent.useWebEngineHtml
+                visible: !bodyContainer.useWebEngineHtml
                 clip: true
                 Controls.ScrollBar.horizontal.policy: Controls.ScrollBar.AlwaysOff
                 background: Rectangle {
@@ -472,11 +475,12 @@ Rectangle {
                     color: viewer.effectiveBodyText
                     selectedTextColor: Kirigami.Theme.highlightedTextColor
                     selectionColor: Kirigami.Theme.highlightColor
-                    textFormat: (!viewer.showPlainOnly && viewer.messageDetail && viewer.messageDetail.html_body_sanitized)
+                    textFormat: (!bodyContainer.useWebEngineHtml && viewer.visible && !viewer.showPlainOnly && viewer.messageDetail && viewer.messageDetail.html_body_sanitized)
                                 ? TextEdit.RichText
                                 : TextEdit.PlainText
                     text: {
-                        if (!viewer.messageDetail) return ""
+                        // Never parse huge HTML emails in QTextDocument while hidden or while WebEngine is active!
+                        if (!viewer.visible || bodyContainer.useWebEngineHtml || !viewer.messageDetail) return ""
                         if (!viewer.showPlainOnly && viewer.messageDetail.html_body_sanitized) {
                             return viewer.messageDetail.html_body_sanitized
                         }

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build a Fedora RPM package from this source tree. Writes target/dist/tenebraemail-*.rpm.
-# Run on Fedora (or inside a fedora:latest container) with build dependencies installed.
+# Run on Fedora 45 (or inside a fedora:45 container) with build dependencies installed.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
