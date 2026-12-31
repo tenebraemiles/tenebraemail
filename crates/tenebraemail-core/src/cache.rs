@@ -577,6 +577,62 @@ impl EncryptedCache {
         Ok(Some((env, body, attachments)))
     }
 
+    /// Decrypts only the envelope (skipping body and attachment blobs) for fast UI lookups.
+    pub fn get_message_envelope(&self, message_id: &str) -> Result<Option<MessageEnvelope>> {
+        let conn = self.lock_conn()?;
+        let row: Option<(String, u32, i32, i32, Vec<u8>)> = conn
+            .query_row(
+                "SELECT account_id, flags, has_body_cached, is_pinned, enc_envelope
+                 FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((account_id, flags_bits, has_body, is_pinned, enc_env)) = row else {
+            return Ok(None);
+        };
+        let env_aad = format!("v1:{account_id}:env:{message_id}");
+        let mut env: MessageEnvelope =
+            serde_json::from_slice(&self.cipher.decrypt(&enc_env, env_aad.as_bytes())?)?;
+        env.flags = MessageFlags::from_bitmask(flags_bits);
+        env.has_body_cached = has_body != 0;
+        env.is_pinned = is_pinned != 0;
+        Ok(Some(env))
+    }
+
+    /// Ultra-fast, zero-decryption metadata lookup for a batch of message IDs:
+    /// returns `(message_id, account_id, folder_id, remote_uid, flags)` in one SQLite lock.
+    pub fn get_messages_meta_batch(
+        &self,
+        message_ids: &[String],
+    ) -> Result<Vec<(String, String, String, String, MessageFlags)>> {
+        if message_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, folder_id, remote_uid, flags FROM messages WHERE id = ?1",
+        )?;
+        let mut out = Vec::with_capacity(message_ids.len());
+        for mid in message_ids {
+            if let Some(row) = stmt
+                .query_row(params![mid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        MessageFlags::from_bitmask(r.get::<_, u32>(4)?),
+                    ))
+                })
+                .optional()?
+            {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
     /// Decrypts and returns a cached attachment's binary bytes.
     pub fn get_attachment_data(&self, attachment_id: &str) -> Result<Option<(AttachmentMeta, Vec<u8>)>> {
         let now = Utc::now().timestamp();
@@ -623,50 +679,97 @@ impl EncryptedCache {
     }
 
     pub fn update_flags(&self, message_id: &str, flags: MessageFlags) -> Result<()> {
+        self.update_flags_batch(&[message_id.to_string()], |_| flags)
+    }
+
+    /// Updates flags for one or more messages in a single SQLite transaction, propagating to
+    /// Gmail label siblings and updating folder unread counts via exact deltas (preserving
+    /// authoritative server counts on large folders where only a window of messages is cached).
+    pub fn update_flags_batch(
+        &self,
+        message_ids: &[String],
+        mutator: impl Fn(MessageFlags) -> MessageFlags,
+    ) -> Result<()> {
+        if message_ids.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
-        let info: Option<(String, String, Option<String>)> = tx
-            .query_row(
-                "SELECT account_id, folder_id, message_id_hash FROM messages WHERE id = ?1",
-                params![message_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
+        let mut unread_deltas: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        let mut processed_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
 
-        let mut touched_folders = std::collections::HashSet::new();
-        if let Some((account_id, folder_id, msg_id_hash)) = info {
-            touched_folders.insert(folder_id);
-            tx.execute(
-                "UPDATE messages SET flags = ?1 WHERE id = ?2",
-                params![flags.to_bitmask(), message_id],
-            )?;
+        for message_id in message_ids {
+            if !processed_ids.insert(message_id.clone()) {
+                continue;
+            }
+            let info: Option<(String, String, u32, Option<String>)> = tx
+                .query_row(
+                    "SELECT account_id, folder_id, flags, message_id_hash FROM messages WHERE id = ?1",
+                    params![message_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+
+            let Some((account_id, folder_id, old_bits, msg_id_hash)) = info else {
+                continue;
+            };
+            let old_flags = MessageFlags::from_bitmask(old_bits);
+            let new_flags = mutator(old_flags);
+            let new_bits = new_flags.to_bitmask();
+
+            if old_bits != new_bits {
+                tx.execute(
+                    "UPDATE messages SET flags = ?1 WHERE id = ?2",
+                    params![new_bits, message_id],
+                )?;
+                let delta = match (old_flags.seen, new_flags.seen) {
+                    (false, true) => -1,
+                    (true, false) => 1,
+                    _ => 0,
+                };
+                if delta != 0 {
+                    *unread_deltas.entry(folder_id).or_insert(0) += delta;
+                }
+            }
 
             // Propagate flags to sibling copies sharing the same RFC 5322 Message-ID in other
             // folders of the same account (crucial for Gmail labels like Inbox + [Gmail]/All Mail).
             if let Some(hash) = msg_id_hash {
-                let sibling_folders: Vec<String> = {
+                let siblings: Vec<(String, String, u32)> = {
                     let mut stmt = tx.prepare(
-                        "SELECT DISTINCT folder_id FROM messages
+                        "SELECT id, folder_id, flags FROM messages
                          WHERE account_id = ?1 AND message_id_hash = ?2 AND id != ?3",
                     )?;
-                    let rows = stmt.query_map(params![account_id, hash, message_id], |r| r.get(0))?;
+                    let rows = stmt.query_map(params![account_id, hash, message_id], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?;
                     rows.collect::<std::result::Result<Vec<_>, _>>()?
                 };
-                if !sibling_folders.is_empty() {
-                    tx.execute(
-                        "UPDATE messages SET flags = ?1
-                         WHERE account_id = ?2 AND message_id_hash = ?3 AND id != ?4",
-                        params![flags.to_bitmask(), account_id, hash, message_id],
-                    )?;
-                    for sf in sibling_folders {
-                        touched_folders.insert(sf);
+                for (sid, sfid, s_old_bits) in siblings {
+                    processed_ids.insert(sid.clone());
+                    let s_old = MessageFlags::from_bitmask(s_old_bits);
+                    if s_old_bits != new_bits {
+                        tx.execute(
+                            "UPDATE messages SET flags = ?1 WHERE id = ?2",
+                            params![new_bits, sid],
+                        )?;
+                        let s_delta = match (s_old.seen, new_flags.seen) {
+                            (false, true) => -1,
+                            (true, false) => 1,
+                            _ => 0,
+                        };
+                        if s_delta != 0 {
+                            *unread_deltas.entry(sfid).or_insert(0) += s_delta;
+                        }
                     }
                 }
             }
         }
 
-        for fid in touched_folders {
-            recompute_folder_counts_tx(&tx, &fid)?;
+        for (fid, unread_delta) in unread_deltas {
+            adjust_folder_counts_tx(&tx, &fid, 0, unread_delta)?;
         }
         tx.commit()?;
         Ok(())
@@ -682,29 +785,58 @@ impl EncryptedCache {
     }
 
     pub fn move_message(&self, message_id: &str, target_folder_id: &str) -> Result<()> {
+        self.move_messages(&[message_id.to_string()], target_folder_id)
+    }
+
+    pub fn move_messages(&self, message_ids: &[String], target_folder_id: &str) -> Result<()> {
+        if message_ids.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
-        let old_folder: Option<String> = tx
-            .query_row(
-                "SELECT folder_id FROM messages WHERE id = ?1",
-                params![message_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        tx.execute(
-            "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
-            params![target_folder_id, message_id],
-        )?;
-        if let Some(old) = old_folder {
-            recompute_folder_counts_tx(&tx, &old)?;
+        let mut deltas: std::collections::HashMap<String, (i64, i64)> =
+            std::collections::HashMap::new();
+
+        for message_id in message_ids {
+            let row: Option<(String, u32)> = tx
+                .query_row(
+                    "SELECT folder_id, flags FROM messages WHERE id = ?1",
+                    params![message_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((old_folder, flags_bits)) = row else {
+                continue;
+            };
+            if old_folder == target_folder_id {
+                continue;
+            }
+            let unread = if !MessageFlags::from_bitmask(flags_bits).seen {
+                1
+            } else {
+                0
+            };
+            tx.execute(
+                "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
+                params![target_folder_id, message_id],
+            )?;
+            let old_entry = deltas.entry(old_folder).or_insert((0, 0));
+            old_entry.0 -= 1;
+            old_entry.1 -= unread;
+            let new_entry = deltas.entry(target_folder_id.to_string()).or_insert((0, 0));
+            new_entry.0 += 1;
+            new_entry.1 += unread;
         }
-        recompute_folder_counts_tx(&tx, target_folder_id)?;
+
+        for (fid, (t_delta, u_delta)) in deltas {
+            adjust_folder_counts_tx(&tx, &fid, t_delta, u_delta)?;
+        }
         tx.commit()?;
         Ok(())
     }
 
     pub fn delete_message(&self, message_id: &str) -> Result<()> {
-        self.delete_message_and_siblings(message_id, false, None)
+        self.delete_messages_and_siblings(&[message_id.to_string()], false, None)
     }
 
     /// Deletes a cached message and optionally any sibling copies sharing the same
@@ -716,54 +848,100 @@ impl EncryptedCache {
         remove_non_trash_siblings: bool,
         trash_folder_id: Option<&str>,
     ) -> Result<()> {
+        self.delete_messages_and_siblings(
+            &[message_id.to_string()],
+            remove_non_trash_siblings,
+            trash_folder_id,
+        )
+    }
+
+    /// Deletes a batch of cached messages (and optional Gmail non-Trash siblings) in a
+    /// single SQLite transaction, adjusting folder total/unread counts by exact deltas.
+    pub fn delete_messages_and_siblings(
+        &self,
+        message_ids: &[String],
+        remove_non_trash_siblings: bool,
+        trash_folder_id: Option<&str>,
+    ) -> Result<()> {
+        if message_ids.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
-        let target: Option<(String, String, Option<String>)> = tx
-            .query_row(
-                "SELECT account_id, folder_id, message_id_hash FROM messages WHERE id = ?1",
-                params![message_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
+        // folder_id -> (total_delta, unread_delta)
+        let mut deltas: std::collections::HashMap<String, (i64, i64)> =
+            std::collections::HashMap::new();
+        let mut deleted_set: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
 
-        let mut affected_folders: Vec<String> = Vec::new();
-        if let Some((account_id, folder_id, msg_hash)) = target {
-            affected_folders.push(folder_id);
-            tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+        for message_id in message_ids {
+            if !deleted_set.insert(message_id.clone()) {
+                continue;
+            }
+            let target: Option<(String, String, u32, Option<String>)> = tx
+                .query_row(
+                    "SELECT account_id, folder_id, flags, message_id_hash FROM messages WHERE id = ?1",
+                    params![message_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
 
-            if remove_non_trash_siblings {
-                if let Some(hash) = msg_hash {
-                    let mut sibling_ids: Vec<(String, String)> = Vec::new();
-                    {
-                        let mut stmt = tx.prepare(
-                            "SELECT id, folder_id FROM messages
-                             WHERE account_id = ?1 AND message_id_hash = ?2 AND id != ?3",
-                        )?;
-                        let rows = stmt.query_map(
-                            params![account_id, hash, message_id],
-                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                        )?;
-                        for row in rows {
-                            let (sid, sfid) = row?;
-                            if trash_folder_id != Some(sfid.as_str()) {
-                                sibling_ids.push((sid, sfid));
+            if let Some((account_id, folder_id, flags_bits, msg_hash)) = target {
+                let unread = if !MessageFlags::from_bitmask(flags_bits).seen {
+                    1
+                } else {
+                    0
+                };
+                tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+                let e = deltas.entry(folder_id).or_insert((0, 0));
+                e.0 -= 1;
+                e.1 -= unread;
+
+                if remove_non_trash_siblings {
+                    if let Some(hash) = msg_hash {
+                        let mut siblings: Vec<(String, String, u32)> = Vec::new();
+                        {
+                            let mut stmt = tx.prepare(
+                                "SELECT id, folder_id, flags FROM messages
+                                 WHERE account_id = ?1 AND message_id_hash = ?2 AND id != ?3",
+                            )?;
+                            let rows = stmt.query_map(
+                                params![account_id, hash, message_id],
+                                |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, String>(1)?,
+                                        r.get::<_, u32>(2)?,
+                                    ))
+                                },
+                            )?;
+                            for row in rows {
+                                let (sid, sfid, sbits) = row?;
+                                if trash_folder_id != Some(sfid.as_str()) {
+                                    siblings.push((sid, sfid, sbits));
+                                }
                             }
                         }
-                    }
-                    for (sid, sfid) in sibling_ids {
-                        tx.execute("DELETE FROM messages WHERE id = ?1", params![sid])?;
-                        if !affected_folders.contains(&sfid) {
-                            affected_folders.push(sfid);
+                        for (sid, sfid, sbits) in siblings {
+                            if deleted_set.insert(sid.clone()) {
+                                let sunread = if !MessageFlags::from_bitmask(sbits).seen {
+                                    1
+                                } else {
+                                    0
+                                };
+                                tx.execute("DELETE FROM messages WHERE id = ?1", params![sid])?;
+                                let se = deltas.entry(sfid).or_insert((0, 0));
+                                se.0 -= 1;
+                                se.1 -= sunread;
+                            }
                         }
                     }
                 }
             }
-        } else {
-            tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
         }
 
-        for fid in affected_folders {
-            recompute_folder_counts_tx(&tx, &fid)?;
+        for (fid, (t_delta, u_delta)) in deltas {
+            adjust_folder_counts_tx(&tx, &fid, t_delta, u_delta)?;
         }
         tx.commit()?;
         Ok(())
@@ -1355,6 +1533,47 @@ fn recompute_folder_counts_tx(tx: &rusqlite::Transaction<'_>, folder_id: &str) -
     Ok(())
 }
 
+/// Adjusts a folder's stored `(total_count, unread_count)` by exact deltas while preserving
+/// authoritative server counts on large folders where only a subset of messages is cached locally.
+fn adjust_folder_counts_tx(
+    tx: &rusqlite::Transaction<'_>,
+    folder_id: &str,
+    total_delta: i64,
+    unread_delta: i64,
+) -> Result<()> {
+    let local_total: u32 = tx.query_row(
+        "SELECT COUNT(*) FROM messages WHERE folder_id = ?1",
+        params![folder_id],
+        |r| r.get(0),
+    )?;
+    let local_unread: u32 = tx.query_row(
+        "SELECT COUNT(*) FROM messages WHERE folder_id = ?1 AND (flags & 1) = 0",
+        params![folder_id],
+        |r| r.get(0),
+    )?;
+    let current: Option<(u32, u32)> = tx
+        .query_row(
+            "SELECT total_count, unread_count FROM folders WHERE id = ?1",
+            params![folder_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (next_total, next_unread) = if let Some((cur_total, cur_unread)) = current {
+        let t = (cur_total as i64 + total_delta).max(local_total as i64) as u32;
+        let u = (cur_unread as i64 + unread_delta)
+            .max(local_unread as i64)
+            .min(t as i64) as u32;
+        (t, u)
+    } else {
+        (local_total, local_unread)
+    };
+    tx.execute(
+        "UPDATE folders SET total_count = ?1, unread_count = ?2 WHERE id = ?3",
+        params![next_total, next_unread, folder_id],
+    )?;
+    Ok(())
+}
+
 pub fn format_timestamp(dt: &DateTime<Utc>) -> String {
     dt.to_rfc3339()
 }
@@ -1769,5 +1988,63 @@ mod tests {
         let live = evaluate_cache_disk_space(tmp.path(), 512);
         assert!(live.disk_info_available);
         assert!(live.total_bytes > 0);
+    }
+
+    #[test]
+    fn batch_delete_and_flags_preserve_server_counts_on_partially_cached_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cipher = VaultCipher::generate_random();
+        let cache = EncryptedCache::open(tmp.path(), cipher, 64).unwrap();
+        cache.ensure_default_folders("acct1").unwrap();
+
+        // Cache 3 unread + 1 read message locally, then set authoritative server counts
+        // simulating a large mailbox where only a window of messages is cached locally.
+        for i in 0..4 {
+            let mut env = sample_envelope(&format!("msg-{i}"), &format!("Msg {i}"), i * 10);
+            env.flags.seen = i == 3;
+            cache.upsert_message(&env, None, &[], true, 1024).unwrap();
+        }
+        cache.set_folder_counts("acct1:INBOX", 500, 120).unwrap();
+
+        // Zero-decryption batch metadata lookup returns all requested items accurately.
+        let meta = cache
+            .get_messages_meta_batch(&["msg-0".into(), "msg-1".into(), "msg-3".into()])
+            .unwrap();
+        assert_eq!(meta.len(), 3);
+        assert!(!meta[0].4.seen);
+        assert!(meta[2].4.seen);
+
+        // Batch delete 2 unread + 1 read message -> total drops by 3 (497), unread drops by 2 (118).
+        cache
+            .delete_messages_and_siblings(
+                &["msg-0".into(), "msg-1".into(), "msg-3".into()],
+                false,
+                None,
+            )
+            .unwrap();
+        let after_del = cache
+            .list_folders("acct1")
+            .unwrap()
+            .into_iter()
+            .find(|f| f.id == "acct1:INBOX")
+            .unwrap();
+        assert_eq!(after_del.total_count, 497);
+        assert_eq!(after_del.unread_count, 118);
+
+        // Marking the remaining cached unread message read decrements unread by 1 (117).
+        cache
+            .update_flags_batch(&["msg-2".into()], |mut f| {
+                f.seen = true;
+                f
+            })
+            .unwrap();
+        let after_read = cache
+            .list_folders("acct1")
+            .unwrap()
+            .into_iter()
+            .find(|f| f.id == "acct1:INBOX")
+            .unwrap();
+        assert_eq!(after_read.total_count, 497);
+        assert_eq!(after_read.unread_count, 117);
     }
 }

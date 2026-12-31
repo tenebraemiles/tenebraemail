@@ -330,24 +330,75 @@ impl MailService {
         Ok(result)
     }
 
+    /// Resolves a JMAP session URL for alias discovery if the account uses JMAP or is hosted on
+    /// a JMAP-capable provider like Fastmail (including custom domains connected via IMAP).
+    fn static_jmap_url_for_account(account: &AccountConfig) -> Option<String> {
+        if let Some(ref url) = account.jmap_url {
+            if !url.trim().is_empty() {
+                return Some(url.trim().to_string());
+            }
+        }
+        if autoconfig::is_fastmail_host(&account.incoming_host)
+            || autoconfig::is_fastmail_host(&account.smtp_host)
+        {
+            return Some("https://api.fastmail.com/jmap/session".to_string());
+        }
+        if account.incoming_protocol == IncomingProtocol::Jmap {
+            return Some(jmap::session_url(account));
+        }
+        None
+    }
+
     /// Actively fetches sender aliases from the remote server when supported (JMAP `Identity/get`,
-    /// such as Fastmail). Returns the merged alias list.
+    /// including Fastmail accounts configured via JMAP or IMAP with custom domains).
+    /// Returns the merged alias list.
     pub async fn sync_account_aliases(
         &self,
         account_id: &str,
     ) -> Result<Vec<crate::config::AccountAlias>> {
         let cfg = self.config_snapshot();
-        let account = cfg
+        let mut account = cfg
             .find_account(account_id)
             .cloned()
             .ok_or_else(|| MailError::NotFound(format!("Account '{account_id}' not found")))?;
-        if account.incoming_protocol != IncomingProtocol::Jmap {
+
+        let resolved_url = match Self::static_jmap_url_for_account(&account) {
+            Some(url) => Some(url),
+            None => autoconfig::discover_jmap_session_url(&account.email).await,
+        };
+
+        let Some(jmap_url) = resolved_url else {
             return Err(MailError::Validation(
-                "Automatic alias discovery is supported for JMAP accounts (e.g. Fastmail). For IMAP/POP3 accounts, add aliases manually below.".to_string(),
+                "Automatic alias discovery is supported for JMAP / Fastmail accounts. For other IMAP/POP3 providers, add aliases manually below.".to_string(),
             ));
-        }
+        };
+
+        let persist_jmap_url = account.jmap_url.as_deref().unwrap_or("").trim().is_empty();
+        account.jmap_url = Some(jmap_url.clone());
+
         let secret = self.resolve_account_secret(&account).await?;
-        let discovered = jmap::list_identities(&account, &secret, cfg.security.strict_tls).await?;
+        let discovered = match jmap::list_identities(&account, &secret, cfg.security.strict_tls)
+            .await
+        {
+            Ok(list) => list,
+            Err(e) => {
+                let err_str = e.to_string();
+                if err_str.contains("401") || err_str.contains("403") {
+                    return Err(MailError::Jmap(format!(
+                        "Could not authenticate with JMAP ({jmap_url}) to fetch aliases ({err_str}). On Fastmail, ensure your App Password allows JMAP/All access or switch this account to JMAP with an API Token (Email + Submission scopes)."
+                    )));
+                }
+                return Err(e);
+            }
+        };
+
+        if persist_jmap_url {
+            let mut wcfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(a) = wcfg.find_account_mut(account_id) {
+                a.jmap_url = Some(jmap_url);
+                let _ = wcfg.save(&self.paths);
+            }
+        }
         self.merge_discovered_aliases(account_id, discovered)
     }
 
@@ -481,6 +532,33 @@ impl MailService {
                 for (folder_id, total, unseen) in status_counts {
                     let _ = cache.set_folder_counts(&folder_id, total, unseen);
                 }
+                // For IMAP accounts hosted on a JMAP-capable provider (e.g. Fastmail custom domains),
+                // automatically discover sending identities / aliases via JMAP Identity/get.
+                if let Some(jmap_url) = Self::static_jmap_url_for_account(&account) {
+                    let mut jmap_acct = account.clone();
+                    jmap_acct.jmap_url = Some(jmap_url);
+                    match jmap::list_identities(&jmap_acct, &secret, strict_tls).await {
+                        Ok(remote_aliases) => {
+                            let count = remote_aliases.len();
+                            if let Ok(merged) =
+                                self.merge_discovered_aliases(&account.id, remote_aliases)
+                            {
+                                tracing::info!(
+                                    "Discovered {} JMAP alias(es) for IMAP account {} ({} total)",
+                                    count,
+                                    account.email,
+                                    merged.len()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "Optional JMAP alias discovery skipped for IMAP account {}: {e}",
+                                account.email
+                            );
+                        }
+                    }
+                }
             }
             IncomingProtocol::Pop3 => {
                 let folders = cache.ensure_default_folders(&account.id)?;
@@ -515,10 +593,16 @@ impl MailService {
                 let remote_folders = jmap::list_folders(&account, &secret, strict_tls).await?;
                 cache.sync_remote_folder_list(&account.id, &remote_folders)?;
                 // Automatically discover JMAP sender identities / aliases (e.g. Fastmail).
-                if let Ok(remote_aliases) =
-                    jmap::list_identities(&account, &secret, strict_tls).await
-                {
-                    let _ = self.merge_discovered_aliases(&account.id, remote_aliases);
+                match jmap::list_identities(&account, &secret, strict_tls).await {
+                    Ok(remote_aliases) => {
+                        let _ = self.merge_discovered_aliases(&account.id, remote_aliases);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "JMAP alias discovery failed for {}: {e}",
+                            account.email
+                        );
+                    }
                 }
                 let folders = cache.list_folders(&account.id)?;
                 for folder in folders.iter().filter(|f| f.selectable) {
@@ -638,6 +722,17 @@ impl MailService {
     ) -> Result<Vec<MessageEnvelope>> {
         let cache = self.require_cache()?;
         cache.list_messages(account_id, folder_id, limit, offset)
+    }
+
+    pub fn get_message_envelope(&self, message_id: &str) -> Result<Option<MessageEnvelope>> {
+        self.require_cache()?.get_message_envelope(message_id)
+    }
+
+    pub fn get_messages_meta_batch(
+        &self,
+        message_ids: &[String],
+    ) -> Result<Vec<(String, String, String, String, MessageFlags)>> {
+        self.require_cache()?.get_messages_meta_batch(message_ids)
     }
 
     pub fn search_messages(
@@ -822,6 +917,147 @@ impl MailService {
         Ok(())
     }
 
+    /// Marks a batch of messages as read/unread in a single remote session per folder
+    /// and a single local SQLite transaction.
+    pub async fn set_messages_read(&self, message_ids: &[String], seen: bool) -> Result<usize> {
+        self.set_messages_single_flag_batch(message_ids, "\\Seen", "$seen", seen, |mut f| {
+            f.seen = seen;
+            f
+        })
+        .await
+    }
+
+    /// Stars/unstars a batch of messages in a single remote session per folder
+    /// and a single local SQLite transaction.
+    pub async fn set_messages_starred(
+        &self,
+        message_ids: &[String],
+        flagged: bool,
+    ) -> Result<usize> {
+        self.set_messages_single_flag_batch(
+            message_ids,
+            "\\Flagged",
+            "$flagged",
+            flagged,
+            |mut f| {
+                f.flagged = flagged;
+                f
+            },
+        )
+        .await
+    }
+
+    async fn set_messages_single_flag_batch(
+        &self,
+        message_ids: &[String],
+        imap_flag: &str,
+        jmap_keyword: &str,
+        add: bool,
+        mutator: impl Fn(MessageFlags) -> MessageFlags,
+    ) -> Result<usize> {
+        if message_ids.is_empty() {
+            return Ok(0);
+        }
+        let cache = self.require_cache()?;
+        let metas = cache.get_messages_meta_batch(message_ids)?;
+        if metas.is_empty() {
+            return Ok(0);
+        }
+
+        // Group by (account_id, folder_id) so each folder commits in ONE remote session.
+        let mut groups: std::collections::BTreeMap<(String, String), Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
+        for (mid, acct_id, fld_id, uid, _flags) in metas {
+            groups
+                .entry((acct_id, fld_id))
+                .or_default()
+                .push((mid, uid));
+        }
+
+        let cfg = self.config_snapshot();
+        let mut total_updated = 0usize;
+
+        for ((acct_id, fld_id), items) in groups {
+            let group_mids: Vec<String> = items.iter().map(|(m, _)| m.clone()).collect();
+            let group_uids: Vec<String> = items.iter().map(|(_, u)| u.clone()).collect();
+            let mut imap_status_updates: Vec<(String, u32, u32)> = Vec::new();
+
+            if let Some(account) = cfg.find_account(&acct_id) {
+                match account.incoming_protocol {
+                    IncomingProtocol::Imap => {
+                        let secret = self.resolve_account_secret(account).await?;
+                        let account_folders = cache.list_folders(&account.id)?;
+                        let remote_folder = account_folders
+                            .iter()
+                            .find(|f| f.id == fld_id)
+                            .map(|f| f.remote_path.clone())
+                            .unwrap_or_else(|| "INBOX".to_string());
+
+                        let mut status_targets: Vec<(String, String)> = Vec::new();
+                        status_targets.push((fld_id.clone(), remote_folder.clone()));
+                        if Self::is_gmail_account(account, &account_folders) {
+                            for f in &account_folders {
+                                if !f.selectable {
+                                    continue;
+                                }
+                                let is_all_mail = f.role == FolderRole::Archive
+                                    || f.remote_path.to_ascii_lowercase().contains("all mail")
+                                    || f.remote_path.to_ascii_lowercase().contains("todos");
+                                let is_inbox = f.role == FolderRole::Inbox;
+                                if (is_all_mail || is_inbox)
+                                    && !status_targets.iter().any(|(_, rp)| rp == &f.remote_path)
+                                {
+                                    status_targets.push((f.id.clone(), f.remote_path.clone()));
+                                }
+                            }
+                        }
+                        let remote_status_paths: Vec<String> =
+                            status_targets.iter().map(|(_, rp)| rp.clone()).collect();
+
+                        let updated = imap::set_remote_flag_batch_and_check_status(
+                            account,
+                            &secret,
+                            &remote_folder,
+                            &group_uids,
+                            imap_flag,
+                            add,
+                            &remote_status_paths,
+                            cfg.security.strict_tls,
+                        )
+                        .await?;
+                        for (remote_path, total, unseen) in updated {
+                            if let Some((fid, _)) =
+                                status_targets.iter().find(|(_, rp)| rp == &remote_path)
+                            {
+                                imap_status_updates.push((fid.clone(), total, unseen));
+                            }
+                        }
+                    }
+                    IncomingProtocol::Jmap => {
+                        let secret = self.resolve_account_secret(account).await?;
+                        jmap::set_messages_keyword(
+                            account,
+                            &secret,
+                            &group_uids,
+                            jmap_keyword,
+                            add,
+                            cfg.security.strict_tls,
+                        )
+                        .await?;
+                    }
+                    IncomingProtocol::Pop3 => {}
+                }
+            }
+
+            cache.update_flags_batch(&group_mids, &mutator)?;
+            for (fid, total, unseen) in imap_status_updates {
+                let _ = cache.set_folder_counts(&fid, total, unseen);
+            }
+            total_updated += group_mids.len();
+        }
+        Ok(total_updated)
+    }
+
     pub fn set_message_pinned(&self, message_id: &str, pinned: bool) -> Result<()> {
         self.require_cache()?.set_pinned(message_id, pinned)
     }
@@ -837,149 +1073,188 @@ impl MailService {
     ///
     /// Returns `Ok(true)` if moved to Trash, `Ok(false)` if permanently deleted.
     pub async fn delete_message(&self, message_id: &str) -> Result<bool> {
-        let cache = self.require_cache()?;
-        let Some((env, _, _)) = cache.get_message(message_id)? else {
-            return Ok(false);
-        };
+        let (_, moved_to_trash) = self.delete_messages(&[message_id.to_string()]).await?;
+        Ok(moved_to_trash)
+    }
 
-        let folders = cache.list_folders(&env.account_id)?;
-        let trash_folder = folders
-            .iter()
-            .find(|f| f.role == FolderRole::Trash && f.selectable)
-            .or_else(|| folders.iter().find(|f| f.role == FolderRole::Trash))
-            .cloned();
-        let in_trash = trash_folder
-            .as_ref()
-            .map(|t| t.id == env.folder_id)
-            .unwrap_or(false);
+    /// Commits a batch of message deletions (move to Trash, or permanent delete if already in Trash)
+    /// in a single remote session per `(account, folder)` and a single local SQLite transaction.
+    ///
+    /// Returns `Ok((deleted_count, any_moved_to_trash))`.
+    pub async fn delete_messages(&self, message_ids: &[String]) -> Result<(usize, bool)> {
+        if message_ids.is_empty() {
+            return Ok((0, false));
+        }
+        let cache = self.require_cache()?;
+        let metas = cache.get_messages_meta_batch(message_ids)?;
+        if metas.is_empty() {
+            return Ok((0, false));
+        }
+
+        let mut groups: std::collections::BTreeMap<(String, String), Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
+        for (mid, acct_id, fld_id, uid, _flags) in metas {
+            groups
+                .entry((acct_id, fld_id))
+                .or_default()
+                .push((mid, uid));
+        }
 
         let cfg = self.config_snapshot();
-        let Some(account) = cfg.find_account(&env.account_id).cloned() else {
-            // Local welcome/offline account
-            if let Some(trash) = trash_folder {
-                if !in_trash {
-                    cache.move_message(message_id, &trash.id)?;
-                    return Ok(true);
-                }
-            }
-            cache.delete_message(message_id)?;
-            return Ok(false);
-        };
+        let mut total_deleted = 0usize;
+        let mut any_moved_to_trash = false;
 
-        match account.incoming_protocol {
-            IncomingProtocol::Imap => {
-                let secret = self.resolve_account_secret(&account).await?;
-                let remote_folder = folders
-                    .iter()
-                    .find(|f| f.id == env.folder_id)
-                    .map(|f| f.remote_path.clone())
-                    .unwrap_or_else(|| "INBOX".to_string());
-                let trash_remote_path = if !in_trash {
-                    trash_folder.as_ref().map(|t| t.remote_path.as_str())
-                } else {
-                    None
-                };
+        for ((acct_id, fld_id), items) in groups {
+            let group_mids: Vec<String> = items.iter().map(|(m, _)| m.clone()).collect();
+            let group_uids: Vec<String> = items.iter().map(|(_, u)| u.clone()).collect();
+            let folders = cache.list_folders(&acct_id)?;
+            let trash_folder = folders
+                .iter()
+                .find(|f| f.role == FolderRole::Trash && f.selectable)
+                .or_else(|| folders.iter().find(|f| f.role == FolderRole::Trash))
+                .cloned();
+            let in_trash = trash_folder
+                .as_ref()
+                .map(|t| t.id == fld_id)
+                .unwrap_or(false);
 
-                let is_gmail = Self::is_gmail_account(&account, &folders);
-                let mut status_targets: Vec<(String, String)> = Vec::new();
-                status_targets.push((env.folder_id.clone(), remote_folder.clone()));
-                if let Some(ref tf) = trash_folder {
-                    if tf.selectable && tf.remote_path != remote_folder {
-                        status_targets.push((tf.id.clone(), tf.remote_path.clone()));
+            let Some(account) = cfg.find_account(&acct_id).cloned() else {
+                // Local welcome/offline account
+                if let Some(trash) = trash_folder {
+                    if !in_trash {
+                        cache.move_messages(&group_mids, &trash.id)?;
+                        any_moved_to_trash = true;
+                        total_deleted += group_mids.len();
+                        continue;
                     }
                 }
-                if is_gmail {
-                    for f in &folders {
-                        if !f.selectable {
+                cache.delete_messages_and_siblings(&group_mids, false, None)?;
+                total_deleted += group_mids.len();
+                continue;
+            };
+
+            match account.incoming_protocol {
+                IncomingProtocol::Imap => {
+                    let secret = self.resolve_account_secret(&account).await?;
+                    let remote_folder = folders
+                        .iter()
+                        .find(|f| f.id == fld_id)
+                        .map(|f| f.remote_path.clone())
+                        .unwrap_or_else(|| "INBOX".to_string());
+                    let trash_remote_path = if !in_trash {
+                        trash_folder.as_ref().map(|t| t.remote_path.as_str())
+                    } else {
+                        None
+                    };
+
+                    let is_gmail = Self::is_gmail_account(&account, &folders);
+                    let mut status_targets: Vec<(String, String)> = Vec::new();
+                    status_targets.push((fld_id.clone(), remote_folder.clone()));
+                    if let Some(ref tf) = trash_folder {
+                        if tf.selectable && tf.remote_path != remote_folder {
+                            status_targets.push((tf.id.clone(), tf.remote_path.clone()));
+                        }
+                    }
+                    if is_gmail {
+                        for f in &folders {
+                            if !f.selectable {
+                                continue;
+                            }
+                            let is_all_mail = f.role == FolderRole::Archive
+                                || f.remote_path.to_ascii_lowercase().contains("all mail")
+                                || f.remote_path.to_ascii_lowercase().contains("todos");
+                            let is_inbox = f.role == FolderRole::Inbox;
+                            if (is_all_mail || is_inbox)
+                                && !status_targets.iter().any(|(_, rp)| rp == &f.remote_path)
+                            {
+                                status_targets.push((f.id.clone(), f.remote_path.clone()));
+                            }
+                        }
+                    }
+                    let remote_status_paths: Vec<String> =
+                        status_targets.iter().map(|(_, rp)| rp.clone()).collect();
+
+                    let updated_counts = imap::delete_or_trash_messages_and_check_status(
+                        &account,
+                        &secret,
+                        &remote_folder,
+                        &group_uids,
+                        trash_remote_path,
+                        &remote_status_paths,
+                        cfg.security.strict_tls,
+                    )
+                    .await?;
+
+                    cache.delete_messages_and_siblings(
+                        &group_mids,
+                        is_gmail && !in_trash,
+                        trash_folder.as_ref().map(|t| t.id.as_str()),
+                    )?;
+
+                    for (remote_path, total, unseen) in updated_counts {
+                        if let Some((fid, _)) =
+                            status_targets.iter().find(|(_, rp)| rp == &remote_path)
+                        {
+                            let _ = cache.set_folder_counts(fid, total, unseen);
+                        }
+                    }
+                    if trash_remote_path.is_some() {
+                        any_moved_to_trash = true;
+                    }
+                }
+                IncomingProtocol::Jmap => {
+                    let secret = self.resolve_account_secret(&account).await?;
+                    let trash_remote_id = if !in_trash {
+                        trash_folder.as_ref().map(|t| t.remote_path.as_str())
+                    } else {
+                        None
+                    };
+                    jmap::delete_or_trash_messages(
+                        &account,
+                        &secret,
+                        &group_uids,
+                        trash_remote_id,
+                        cfg.security.strict_tls,
+                    )
+                    .await?;
+                    cache.delete_messages_and_siblings(&group_mids, false, None)?;
+                    if trash_remote_id.is_some() {
+                        any_moved_to_trash = true;
+                    }
+                }
+                IncomingProtocol::Pop3 => {
+                    if !in_trash {
+                        if !account.pop3_leave_on_server {
+                            let secret = self.resolve_account_secret(&account).await?;
+                            let _ = pop3::delete_messages_by_uidls(
+                                &account,
+                                &secret,
+                                &group_uids,
+                                cfg.security.strict_tls,
+                            )
+                            .await?;
+                        }
+                        if let Some(trash) = trash_folder {
+                            cache.move_messages(&group_mids, &trash.id)?;
+                            any_moved_to_trash = true;
+                            total_deleted += group_mids.len();
                             continue;
                         }
-                        let is_all_mail = f.role == FolderRole::Archive
-                            || f.remote_path.to_ascii_lowercase().contains("all mail")
-                            || f.remote_path.to_ascii_lowercase().contains("todos");
-                        let is_inbox = f.role == FolderRole::Inbox;
-                        if (is_all_mail || is_inbox)
-                            && !status_targets.iter().any(|(_, rp)| rp == &f.remote_path)
-                        {
-                            status_targets.push((f.id.clone(), f.remote_path.clone()));
-                        }
                     }
+                    let secret = self.resolve_account_secret(&account).await?;
+                    let _ = pop3::delete_messages_by_uidls(
+                        &account,
+                        &secret,
+                        &group_uids,
+                        cfg.security.strict_tls,
+                    )
+                    .await?;
+                    cache.delete_messages_and_siblings(&group_mids, false, None)?;
                 }
-                let remote_status_paths: Vec<String> =
-                    status_targets.iter().map(|(_, rp)| rp.clone()).collect();
-
-                let updated_counts = imap::delete_or_trash_message_and_check_status(
-                    &account,
-                    &secret,
-                    &remote_folder,
-                    &env.remote_uid,
-                    trash_remote_path,
-                    &remote_status_paths,
-                    cfg.security.strict_tls,
-                )
-                .await?;
-
-                cache.delete_message_and_siblings(
-                    message_id,
-                    is_gmail && !in_trash,
-                    trash_folder.as_ref().map(|t| t.id.as_str()),
-                )?;
-
-                for (remote_path, total, unseen) in updated_counts {
-                    if let Some((fid, _)) =
-                        status_targets.iter().find(|(_, rp)| rp == &remote_path)
-                    {
-                        let _ = cache.set_folder_counts(fid, total, unseen);
-                    }
-                }
-                Ok(trash_remote_path.is_some())
             }
-            IncomingProtocol::Jmap => {
-                let secret = self.resolve_account_secret(&account).await?;
-                let trash_remote_id = if !in_trash {
-                    trash_folder.as_ref().map(|t| t.remote_path.as_str())
-                } else {
-                    None
-                };
-                jmap::delete_or_trash_message(
-                    &account,
-                    &secret,
-                    &env.remote_uid,
-                    trash_remote_id,
-                    cfg.security.strict_tls,
-                )
-                .await?;
-                cache.delete_message(message_id)?;
-                Ok(trash_remote_id.is_some())
-            }
-            IncomingProtocol::Pop3 => {
-                if !in_trash {
-                    if !account.pop3_leave_on_server {
-                        let secret = self.resolve_account_secret(&account).await?;
-                        pop3::delete_message_by_uidl(
-                            &account,
-                            &secret,
-                            &env.remote_uid,
-                            cfg.security.strict_tls,
-                        )
-                        .await?;
-                    }
-                    if let Some(trash) = trash_folder {
-                        cache.move_message(message_id, &trash.id)?;
-                        return Ok(true);
-                    }
-                }
-                let secret = self.resolve_account_secret(&account).await?;
-                pop3::delete_message_by_uidl(
-                    &account,
-                    &secret,
-                    &env.remote_uid,
-                    cfg.security.strict_tls,
-                )
-                .await?;
-                cache.delete_message(message_id)?;
-                Ok(false)
-            }
+            total_deleted += group_mids.len();
         }
+        Ok((total_deleted, any_moved_to_trash))
     }
 
     /// Permanently empties the account's Trash folder on the remote server (IMAP/JMAP/POP3)

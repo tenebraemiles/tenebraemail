@@ -339,15 +339,30 @@ pub mod qobject {
 
 #[derive(Debug, Clone)]
 enum PendingActionKind {
-    DeleteMessage {
-        message_id: String,
+    DeleteMessages {
+        /// `(message_id, folder_id, was_unread)`
+        items: Vec<(String, String, bool)>,
         label: String,
     },
     SetMessageFlags {
         message_id: String,
+        folder_id: String,
+        orig_seen: bool,
         flags: MessageFlags,
         label: String,
         notify_on_success: bool,
+    },
+    SetMessagesRead {
+        /// `(message_id, folder_id, orig_seen, target_flags)`
+        items: Vec<(String, String, bool, MessageFlags)>,
+        seen: bool,
+        label: String,
+    },
+    SetMessagesStarred {
+        /// `(message_id, folder_id, orig_seen, target_flags)`
+        items: Vec<(String, String, bool, MessageFlags)>,
+        flagged: bool,
+        label: String,
     },
     EmptyTrash {
         account_id: String,
@@ -359,9 +374,28 @@ enum PendingActionKind {
 impl PendingActionKind {
     fn label(&self) -> &str {
         match self {
-            Self::DeleteMessage { label, .. }
+            Self::DeleteMessages { label, .. }
             | Self::SetMessageFlags { label, .. }
+            | Self::SetMessagesRead { label, .. }
+            | Self::SetMessagesStarred { label, .. }
             | Self::EmptyTrash { label, .. } => label,
+        }
+    }
+
+    fn references_delete(&self, message_id: &str) -> bool {
+        match self {
+            Self::DeleteMessages { items, .. } => items.iter().any(|(m, _, _)| m == message_id),
+            _ => false,
+        }
+    }
+
+    fn references_flag(&self, message_id: &str) -> bool {
+        match self {
+            Self::SetMessageFlags { message_id: m, .. } => m == message_id,
+            Self::SetMessagesRead { items, .. } | Self::SetMessagesStarred { items, .. } => {
+                items.iter().any(|(m, _, _, _)| m == message_id)
+            }
+            _ => false,
         }
     }
 }
@@ -373,9 +407,11 @@ struct ActionQueueState {
     active: Option<PendingActionKind>,
     active_abort: Option<tokio::task::AbortHandle>,
     worker_running: bool,
-    pending_delete_ids: HashSet<String>,
+    /// `message_id -> (folder_id, was_unread)` for all queued/in-flight deletions.
+    pending_deletes: HashMap<String, (String, bool)>,
     pending_empty_folder_ids: HashSet<String>,
-    pending_flag_overrides: HashMap<String, MessageFlags>,
+    /// `message_id -> (folder_id, orig_seen, target_flags)` for all queued/in-flight flag updates.
+    pending_flag_overrides: HashMap<String, (String, bool, MessageFlags)>,
 }
 
 impl ActionQueueState {
@@ -436,6 +472,7 @@ pub struct MailControllerRust {
     runtime: Arc<tokio::runtime::Runtime>,
     web_auth_abort: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     action_queue: Arc<Mutex<ActionQueueState>>,
+    remote_images_allowed_for_message: Option<String>,
 }
 
 impl Default for MailControllerRust {
@@ -518,6 +555,7 @@ impl Default for MailControllerRust {
             runtime,
             web_auth_abort: Arc::new(Mutex::new(None)),
             action_queue: Arc::new(Mutex::new(ActionQueueState::default())),
+            remote_images_allowed_for_message: None,
         }
     }
 }
@@ -773,7 +811,102 @@ impl qobject::MailController {
     fn reload_folders(mut self: Pin<&mut Self>, account_id: &str) {
         let svc = self.rust().service.clone();
         match svc.list_folders(account_id) {
-            Ok(folders) => {
+            Ok(mut folders) => {
+                // Apply optimistic pending delete/empty/flag deltas so folder unread & total
+                // counts stay immediately accurate while queued remote actions commit.
+                let (empty_flds, del_map, flag_map) = {
+                    let q = self
+                        .rust()
+                        .action_queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    (
+                        q.pending_empty_folder_ids.clone(),
+                        q.pending_deletes.clone(),
+                        q.pending_flag_overrides.clone(),
+                    )
+                };
+
+                if !empty_flds.is_empty() || !del_map.is_empty() || !flag_map.is_empty() {
+                    let is_gmail = folders.iter().any(|f| {
+                        let p = f.remote_path.to_ascii_lowercase();
+                        p.starts_with("[gmail]/") || p.starts_with("[google mail]/")
+                    });
+                    let trash_id = folders
+                        .iter()
+                        .find(|f| f.role == FolderRole::Trash)
+                        .map(|f| f.id.clone());
+                    let all_mail_id = if is_gmail {
+                        folders
+                            .iter()
+                            .find(|f| {
+                                f.selectable
+                                    && (f.role == FolderRole::Archive
+                                        || f.remote_path.to_ascii_lowercase().contains("all mail")
+                                        || f.remote_path.to_ascii_lowercase().contains("todos"))
+                            })
+                            .map(|f| f.id.clone())
+                    } else {
+                        None
+                    };
+
+                    let mut total_deltas: HashMap<String, i64> = HashMap::new();
+                    let mut unread_deltas: HashMap<String, i64> = HashMap::new();
+
+                    for (fld_id, was_unread) in del_map.values() {
+                        *total_deltas.entry(fld_id.clone()).or_insert(0) -= 1;
+                        if *was_unread {
+                            *unread_deltas.entry(fld_id.clone()).or_insert(0) -= 1;
+                        }
+                        // On Gmail, moving messages to Trash also removes them from [Gmail]/All Mail.
+                        if let Some(ref am_id) = all_mail_id {
+                            if am_id != fld_id && trash_id.as_deref() != Some(fld_id.as_str()) {
+                                *total_deltas.entry(am_id.clone()).or_insert(0) -= 1;
+                                if *was_unread {
+                                    *unread_deltas.entry(am_id.clone()).or_insert(0) -= 1;
+                                }
+                            }
+                        }
+                    }
+
+                    for (mid, (fld_id, orig_seen, target_flags)) in &flag_map {
+                        if del_map.contains_key(mid) {
+                            continue;
+                        }
+                        let delta = match (*orig_seen, target_flags.seen) {
+                            (false, true) => -1,
+                            (true, false) => 1,
+                            _ => 0,
+                        };
+                        if delta != 0 {
+                            *unread_deltas.entry(fld_id.clone()).or_insert(0) += delta;
+                            if let Some(ref am_id) = all_mail_id {
+                                if am_id != fld_id && trash_id.as_deref() != Some(fld_id.as_str()) {
+                                    *unread_deltas.entry(am_id.clone()).or_insert(0) += delta;
+                                }
+                            }
+                        }
+                    }
+
+                    for f in &mut folders {
+                        if empty_flds.contains(&f.id) {
+                            f.unread_count = 0;
+                            f.total_count = 0;
+                            continue;
+                        }
+                        let t_delta = total_deltas.get(&f.id).copied().unwrap_or(0);
+                        let u_delta = unread_deltas.get(&f.id).copied().unwrap_or(0);
+                        if t_delta != 0 || u_delta != 0 {
+                            let next_total = (f.total_count as i64 + t_delta).max(0) as u32;
+                            let next_unread = (f.unread_count as i64 + u_delta)
+                                .max(0)
+                                .min(next_total as i64) as u32;
+                            f.total_count = next_total;
+                            f.unread_count = next_unread;
+                        }
+                    }
+                }
+
                 if let Ok(j) = serde_json::to_string(&folders) {
                     self.as_mut().set_folders_json(QString::from(j.as_str()));
                 }
@@ -826,26 +959,26 @@ impl qobject::MailController {
             Ok(mut msgs) => {
                 // Apply optimistic pending delete/empty/flag state so UI responds immediately while
                 // queued actions commit to the remote server.
-                let (del_ids, empty_flds, flag_overrides) = {
+                let (del_map, empty_flds, flag_overrides) = {
                     let q = self
                         .rust()
                         .action_queue
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     (
-                        q.pending_delete_ids.clone(),
+                        q.pending_deletes.clone(),
                         q.pending_empty_folder_ids.clone(),
                         q.pending_flag_overrides.clone(),
                     )
                 };
-                if !del_ids.is_empty() || !empty_flds.is_empty() {
+                if !del_map.is_empty() || !empty_flds.is_empty() {
                     msgs.retain(|m| {
-                        !del_ids.contains(&m.id) && !empty_flds.contains(&m.folder_id)
+                        !del_map.contains_key(&m.id) && !empty_flds.contains(&m.folder_id)
                     });
                 }
                 if !flag_overrides.is_empty() {
                     for m in &mut msgs {
-                        if let Some(ov) = flag_overrides.get(&m.id) {
+                        if let Some((_, _, ov)) = flag_overrides.get(&m.id) {
                             m.flags = *ov;
                         }
                     }
@@ -860,6 +993,7 @@ impl qobject::MailController {
                         let fid = first.id.clone();
                         self.as_mut().load_message_detail(&fid, false);
                     } else {
+                        self.as_mut().rust_mut().remote_images_allowed_for_message = None;
                         self.as_mut().set_selected_message_id(QString::from(""));
                         self.as_mut().set_current_message_json(QString::from(""));
                     }
@@ -884,21 +1018,40 @@ impl qobject::MailController {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             (
-                q.pending_delete_ids.contains(message_id),
-                q.pending_flag_overrides.get(message_id).copied(),
+                q.pending_deletes.contains_key(message_id),
+                q.pending_flag_overrides
+                    .get(message_id)
+                    .map(|(_, _, f)| *f),
             )
         };
         if is_pending_del {
+            self.as_mut().rust_mut().remote_images_allowed_for_message = None;
             self.as_mut().set_selected_message_id(QString::from(""));
             self.as_mut().set_current_message_json(QString::from(""));
             return;
         }
 
+        let prev_id = self.selected_message_id().to_string();
+        let effective_allow_remote_images = if allow_remote_images {
+            self.as_mut().rust_mut().remote_images_allowed_for_message =
+                Some(message_id.to_string());
+            true
+        } else if prev_id == message_id {
+            self.rust()
+                .remote_images_allowed_for_message
+                .as_deref()
+                == Some(message_id)
+        } else {
+            self.as_mut().rust_mut().remote_images_allowed_for_message = None;
+            false
+        };
+
         let svc = self.rust().service.clone();
         self.as_mut()
             .set_selected_message_id(QString::from(message_id));
-        match svc.get_message_detail(message_id, allow_remote_images) {
+        match svc.get_message_detail(message_id, effective_allow_remote_images) {
             Ok(Some(mut detail)) => {
+                let db_seen = detail.envelope.flags.seen;
                 if let Some(ov) = flag_override {
                     detail.envelope.flags = ov;
                 }
@@ -916,6 +1069,8 @@ impl qobject::MailController {
                     let label = format!("Marking \"{}\" as read", truncate_label(&subj, 36));
                     self.as_mut().enqueue_action(PendingActionKind::SetMessageFlags {
                         message_id: message_id.to_string(),
+                        folder_id: detail.envelope.folder_id.clone(),
+                        orig_seen: db_seen,
                         flags: detail.envelope.flags,
                         label,
                         notify_on_success: false,
@@ -979,6 +1134,7 @@ impl qobject::MailController {
 
     pub fn select_account(mut self: Pin<&mut Self>, account_id: QString) {
         let acct = account_id.to_string();
+        self.as_mut().rust_mut().remote_images_allowed_for_message = None;
         self.as_mut().set_selected_account_id(account_id);
         self.as_mut().set_search_query(QString::from(""));
         self.as_mut().set_selected_folder_id(QString::from(""));
@@ -989,6 +1145,9 @@ impl qobject::MailController {
     pub fn select_folder(mut self: Pin<&mut Self>, folder_id: QString) {
         let acct = self.selected_account_id().to_string();
         let fld = folder_id.to_string();
+        if fld != self.selected_folder_id().to_string() {
+            self.as_mut().rust_mut().remote_images_allowed_for_message = None;
+        }
         self.as_mut().set_selected_folder_id(folder_id);
         self.as_mut().set_search_query(QString::from(""));
         self.as_mut().reload_messages(&acct, &fld);
@@ -1022,9 +1181,7 @@ impl qobject::MailController {
                             ));
                             qobj.as_mut().refresh_cache_stats();
                             let cur_a = qobj.selected_account_id().to_string();
-                            let cur_f = qobj.selected_folder_id().to_string();
                             qobj.as_mut().reload_folders(&cur_a);
-                            qobj.as_mut().reload_messages(&cur_a, &cur_f);
                         }
                         Err(e) => {
                             qobj.as_mut()
@@ -1044,6 +1201,12 @@ impl qobject::MailController {
         allow_remote_images: bool,
     ) {
         let mid = message_id.to_string();
+        if !allow_remote_images
+            && mid == self.selected_message_id().to_string()
+            && !self.current_message_json().to_string().is_empty()
+        {
+            return;
+        }
         self.as_mut().load_message_detail(&mid, allow_remote_images);
     }
 
@@ -1291,7 +1454,7 @@ impl qobject::MailController {
         label_fn: impl FnOnce(&MessageFlags, &str) -> String,
     ) {
         let svc = self.rust().service.clone();
-        let Ok(Some(detail)) = svc.get_message_detail(message_id, false) else {
+        let Ok(Some(env)) = svc.get_message_envelope(message_id) else {
             return;
         };
         let mut flags = {
@@ -1300,19 +1463,21 @@ impl qobject::MailController {
                 .action_queue
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if q.pending_delete_ids.contains(message_id) {
+            if q.pending_deletes.contains_key(message_id) {
                 return;
             }
             q.pending_flag_overrides
                 .get(message_id)
-                .copied()
-                .unwrap_or(detail.envelope.flags)
+                .map(|(_, _, f)| *f)
+                .unwrap_or(env.flags)
         };
         mutator(&mut flags);
-        let subj = truncate_label(&detail.envelope.subject, 36);
+        let subj = truncate_label(&env.subject, 36);
         let label = label_fn(&flags, &subj);
         self.as_mut().enqueue_action(PendingActionKind::SetMessageFlags {
             message_id: message_id.to_string(),
+            folder_id: env.folder_id,
+            orig_seen: env.flags.seen,
             flags,
             label,
             notify_on_success: true,
@@ -1322,8 +1487,8 @@ impl qobject::MailController {
     pub fn toggle_pinned(mut self: Pin<&mut Self>, message_id: QString) {
         let mid = message_id.to_string();
         let svc = self.rust().service.clone();
-        if let Ok(Some(detail)) = svc.get_message_detail(&mid, false) {
-            let new_pin = !detail.envelope.is_pinned;
+        if let Ok(Some(env)) = svc.get_message_envelope(&mid) {
+            let new_pin = !env.is_pinned;
             if svc.set_message_pinned(&mid, new_pin).is_ok() {
                 self.as_mut().toast_message(
                     QString::from(if new_pin {
@@ -1352,40 +1517,86 @@ impl qobject::MailController {
                 .action_queue
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if q.pending_delete_ids.contains(&mid) {
+            if q.pending_deletes.contains_key(&mid) {
                 return;
             }
         }
-        let subj = self
-            .rust()
-            .service
-            .get_message_detail(&mid, false)
-            .ok()
-            .flatten()
-            .map(|d| truncate_label(&d.envelope.subject, 36))
-            .unwrap_or_else(|| "message".to_string());
+        let Ok(Some(env)) = self.rust().service.get_message_envelope(&mid) else {
+            return;
+        };
+        let effective_seen = {
+            let q = self
+                .rust()
+                .action_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.pending_flag_overrides
+                .get(&mid)
+                .map(|(_, _, f)| f.seen)
+                .unwrap_or(env.flags.seen)
+        };
+        let subj = truncate_label(&env.subject, 36);
         let label = format!("Deleting \"{subj}\"");
-        self.as_mut().enqueue_action(PendingActionKind::DeleteMessage {
-            message_id: mid,
+        self.as_mut().enqueue_action(PendingActionKind::DeleteMessages {
+            items: vec![(mid, env.folder_id, !effective_seen)],
             label,
         });
     }
 
-    /// Enqueues deletions for multiple selected messages in FIFO order.
+    /// Enqueues deletions for multiple selected messages in ONE fast O(1) UI pass
+    /// (zero body decryption, single batch remote command, single UI refresh).
     pub fn delete_messages_json(mut self: Pin<&mut Self>, message_ids_json: QString) {
         let Ok(ids) = serde_json::from_str::<Vec<String>>(&message_ids_json.to_string()) else {
             return;
         };
-        let mut seen_ids = HashSet::new();
+        let mut unique_ids = Vec::with_capacity(ids.len());
+        let mut seen_ids = HashSet::with_capacity(ids.len());
         for mid in ids {
-            if mid.is_empty() || !seen_ids.insert(mid.clone()) {
-                continue;
+            if !mid.is_empty() && seen_ids.insert(mid.clone()) {
+                unique_ids.push(mid);
             }
-            self.as_mut().delete_message(QString::from(mid.as_str()));
         }
+        if unique_ids.is_empty() {
+            return;
+        }
+        if unique_ids.len() == 1 {
+            self.as_mut()
+                .delete_message(QString::from(unique_ids[0].as_str()));
+            return;
+        }
+
+        let svc = self.rust().service.clone();
+        let Ok(metas) = svc.get_messages_meta_batch(&unique_ids) else {
+            return;
+        };
+        let items: Vec<(String, String, bool)> = {
+            let q = self
+                .rust()
+                .action_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            metas
+                .into_iter()
+                .filter(|(mid, _, _, _, _)| !q.pending_deletes.contains_key(mid))
+                .map(|(mid, _, fld_id, _, db_flags)| {
+                    let eff_seen = q
+                        .pending_flag_overrides
+                        .get(&mid)
+                        .map(|(_, _, f)| f.seen)
+                        .unwrap_or(db_flags.seen);
+                    (mid, fld_id, !eff_seen)
+                })
+                .collect()
+        };
+        if items.is_empty() {
+            return;
+        }
+        let label = format!("Deleting {} messages", items.len());
+        self.as_mut()
+            .enqueue_action(PendingActionKind::DeleteMessages { items, label });
     }
 
-    /// Enqueues Mark Read / Mark Unread for multiple selected messages in FIFO order.
+    /// Enqueues Mark Read / Mark Unread for multiple selected messages in ONE O(1) UI pass.
     pub fn set_messages_read_json(
         mut self: Pin<&mut Self>,
         message_ids_json: QString,
@@ -1394,49 +1605,66 @@ impl qobject::MailController {
         let Ok(ids) = serde_json::from_str::<Vec<String>>(&message_ids_json.to_string()) else {
             return;
         };
-        let svc = self.rust().service.clone();
-        let mut seen_ids = HashSet::new();
+        let mut unique_ids = Vec::with_capacity(ids.len());
+        let mut seen_ids = HashSet::with_capacity(ids.len());
         for mid in ids {
-            if mid.is_empty() || !seen_ids.insert(mid.clone()) {
-                continue;
+            if !mid.is_empty() && seen_ids.insert(mid.clone()) {
+                unique_ids.push(mid);
             }
-            let Ok(Some(detail)) = svc.get_message_detail(&mid, false) else {
-                continue;
-            };
-            let mut flags = {
-                let q = self
-                    .rust()
-                    .action_queue
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if q.pending_delete_ids.contains(&mid) {
-                    continue;
-                }
-                q.pending_flag_overrides
-                    .get(&mid)
-                    .copied()
-                    .unwrap_or(detail.envelope.flags)
-            };
-            if flags.seen == seen {
-                continue;
-            }
-            flags.seen = seen;
-            let subj = truncate_label(&detail.envelope.subject, 36);
-            let label = if seen {
-                format!("Marking \"{subj}\" as read")
-            } else {
-                format!("Marking \"{subj}\" as unread")
-            };
-            self.as_mut().enqueue_action(PendingActionKind::SetMessageFlags {
-                message_id: mid,
-                flags,
-                label,
-                notify_on_success: false,
-            });
         }
+        if unique_ids.is_empty() {
+            return;
+        }
+
+        let svc = self.rust().service.clone();
+        let Ok(metas) = svc.get_messages_meta_batch(&unique_ids) else {
+            return;
+        };
+        let items: Vec<(String, String, bool, MessageFlags)> = {
+            let q = self
+                .rust()
+                .action_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            metas
+                .into_iter()
+                .filter_map(|(mid, _, fld_id, _, db_flags)| {
+                    if q.pending_deletes.contains_key(&mid) {
+                        return None;
+                    }
+                    let mut flags = q
+                        .pending_flag_overrides
+                        .get(&mid)
+                        .map(|(_, _, f)| *f)
+                        .unwrap_or(db_flags);
+                    if flags.seen == seen {
+                        return None;
+                    }
+                    flags.seen = seen;
+                    Some((mid, fld_id, db_flags.seen, flags))
+                })
+                .collect()
+        };
+        if items.is_empty() {
+            return;
+        }
+        let n = items.len();
+        let label = if seen {
+            if n == 1 {
+                "Marking 1 message as read".to_string()
+            } else {
+                format!("Marking {n} messages as read")
+            }
+        } else if n == 1 {
+            "Marking 1 message as unread".to_string()
+        } else {
+            format!("Marking {n} messages as unread")
+        };
+        self.as_mut()
+            .enqueue_action(PendingActionKind::SetMessagesRead { items, seen, label });
     }
 
-    /// Enqueues Star / Unstar for multiple selected messages in FIFO order.
+    /// Enqueues Star / Unstar for multiple selected messages in ONE O(1) UI pass.
     pub fn set_messages_starred_json(
         mut self: Pin<&mut Self>,
         message_ids_json: QString,
@@ -1445,46 +1673,67 @@ impl qobject::MailController {
         let Ok(ids) = serde_json::from_str::<Vec<String>>(&message_ids_json.to_string()) else {
             return;
         };
-        let svc = self.rust().service.clone();
-        let mut seen_ids = HashSet::new();
+        let mut unique_ids = Vec::with_capacity(ids.len());
+        let mut seen_ids = HashSet::with_capacity(ids.len());
         for mid in ids {
-            if mid.is_empty() || !seen_ids.insert(mid.clone()) {
-                continue;
+            if !mid.is_empty() && seen_ids.insert(mid.clone()) {
+                unique_ids.push(mid);
             }
-            let Ok(Some(detail)) = svc.get_message_detail(&mid, false) else {
-                continue;
-            };
-            let mut flags = {
-                let q = self
-                    .rust()
-                    .action_queue
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if q.pending_delete_ids.contains(&mid) {
-                    continue;
-                }
-                q.pending_flag_overrides
-                    .get(&mid)
-                    .copied()
-                    .unwrap_or(detail.envelope.flags)
-            };
-            if flags.flagged == flagged {
-                continue;
-            }
-            flags.flagged = flagged;
-            let subj = truncate_label(&detail.envelope.subject, 36);
-            let label = if flagged {
-                format!("Starring \"{subj}\"")
-            } else {
-                format!("Unstarring \"{subj}\"")
-            };
-            self.as_mut().enqueue_action(PendingActionKind::SetMessageFlags {
-                message_id: mid,
-                flags,
-                label,
-                notify_on_success: false,
-            });
         }
+        if unique_ids.is_empty() {
+            return;
+        }
+
+        let svc = self.rust().service.clone();
+        let Ok(metas) = svc.get_messages_meta_batch(&unique_ids) else {
+            return;
+        };
+        let items: Vec<(String, String, bool, MessageFlags)> = {
+            let q = self
+                .rust()
+                .action_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            metas
+                .into_iter()
+                .filter_map(|(mid, _, fld_id, _, db_flags)| {
+                    if q.pending_deletes.contains_key(&mid) {
+                        return None;
+                    }
+                    let mut flags = q
+                        .pending_flag_overrides
+                        .get(&mid)
+                        .map(|(_, _, f)| *f)
+                        .unwrap_or(db_flags);
+                    if flags.flagged == flagged {
+                        return None;
+                    }
+                    flags.flagged = flagged;
+                    Some((mid, fld_id, db_flags.seen, flags))
+                })
+                .collect()
+        };
+        if items.is_empty() {
+            return;
+        }
+        let n = items.len();
+        let label = if flagged {
+            if n == 1 {
+                "Starring 1 message".to_string()
+            } else {
+                format!("Starring {n} messages")
+            }
+        } else if n == 1 {
+            "Unstarring 1 message".to_string()
+        } else {
+            format!("Unstarring {n} messages")
+        };
+        self.as_mut()
+            .enqueue_action(PendingActionKind::SetMessagesStarred {
+                items,
+                flagged,
+                label,
+            });
     }
 
     /// Permanently empties the Trash folder for `account_id` via the immediate FIFO action queue.
@@ -1561,7 +1810,7 @@ impl qobject::MailController {
                 abort.abort();
             }
             q.worker_running = false;
-            q.pending_delete_ids.clear();
+            q.pending_deletes.clear();
             q.pending_empty_folder_ids.clear();
             q.pending_flag_overrides.clear();
             count
@@ -1572,39 +1821,68 @@ impl qobject::MailController {
         self.as_mut()
             .set_status_message(QString::from("Pending actions cancelled"));
         let acct = self.selected_account_id().to_string();
-        let fld = self.selected_folder_id().to_string();
         if !acct.is_empty() {
             self.as_mut().reload_folders(&acct);
-            if !fld.is_empty() {
-                self.as_mut().reload_messages(&acct, &fld);
-            }
         }
     }
 
     fn enqueue_action(mut self: Pin<&mut Self>, action: PendingActionKind) {
-        let (should_spawn, count, summary, epoch, cleared_selected, cleared_folder) = {
+        let cur_selected_mid = self.selected_message_id().to_string();
+        let (should_spawn, count, summary, epoch, clear_selected_msg, cleared_folder) = {
             let mut q = self
                 .rust()
                 .action_queue
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let (cleared_sel, cleared_fld) = match &action {
-                PendingActionKind::DeleteMessage { message_id, .. } => {
-                    q.pending_delete_ids.insert(message_id.clone());
-                    q.pending_flag_overrides.remove(message_id);
-                    (Some(message_id.clone()), None)
+            let (clear_sel, cleared_fld) = match &action {
+                PendingActionKind::DeleteMessages { items, .. } => {
+                    let mut hit_sel = false;
+                    for (mid, fld_id, was_unread) in items {
+                        q.pending_deletes
+                            .insert(mid.clone(), (fld_id.clone(), *was_unread));
+                        q.pending_flag_overrides.remove(mid);
+                        if mid == &cur_selected_mid {
+                            hit_sel = true;
+                        }
+                    }
+                    (hit_sel, None)
                 }
                 PendingActionKind::SetMessageFlags {
-                    message_id, flags, ..
+                    message_id,
+                    folder_id,
+                    orig_seen,
+                    flags,
+                    ..
                 } => {
-                    q.pending_flag_overrides.insert(message_id.clone(), *flags);
-                    (None, None)
+                    let existing_orig = q
+                        .pending_flag_overrides
+                        .get(message_id)
+                        .map(|(_, os, _)| *os)
+                        .unwrap_or(*orig_seen);
+                    q.pending_flag_overrides.insert(
+                        message_id.clone(),
+                        (folder_id.clone(), existing_orig, *flags),
+                    );
+                    (false, None)
+                }
+                PendingActionKind::SetMessagesRead { items, .. }
+                | PendingActionKind::SetMessagesStarred { items, .. } => {
+                    for (mid, fld_id, orig_seen, flags) in items {
+                        let existing_orig = q
+                            .pending_flag_overrides
+                            .get(mid)
+                            .map(|(_, os, _)| *os)
+                            .unwrap_or(*orig_seen);
+                        q.pending_flag_overrides
+                            .insert(mid.clone(), (fld_id.clone(), existing_orig, *flags));
+                    }
+                    (false, None)
                 }
                 PendingActionKind::EmptyTrash {
                     trash_folder_id, ..
                 } => {
                     q.pending_empty_folder_ids.insert(trash_folder_id.clone());
-                    (None, Some(trash_folder_id.clone()))
+                    (false, Some(trash_folder_id.clone()))
                 }
             };
             q.pending.push_back(action);
@@ -1617,7 +1895,7 @@ impl qobject::MailController {
                 q.total_count(),
                 q.summary(),
                 q.epoch,
-                cleared_sel,
+                clear_sel,
                 cleared_fld,
             )
         };
@@ -1628,23 +1906,23 @@ impl qobject::MailController {
         self.as_mut()
             .set_status_message(QString::from(format!("{summary}…").as_str()));
 
-        // Apply optimistic UI update immediately.
-        if let Some(del_mid) = cleared_selected {
-            if self.selected_message_id().to_string() == del_mid {
-                self.as_mut().set_selected_message_id(QString::from(""));
-                self.as_mut().set_current_message_json(QString::from(""));
-            }
+        // Apply optimistic UI update immediately (once for the whole batch!).
+        if clear_selected_msg {
+            self.as_mut().rust_mut().remote_images_allowed_for_message = None;
+            self.as_mut().set_selected_message_id(QString::from(""));
+            self.as_mut().set_current_message_json(QString::from(""));
         }
         if let Some(empty_fid) = cleared_folder {
             if self.selected_folder_id().to_string() == empty_fid {
+                self.as_mut().rust_mut().remote_images_allowed_for_message = None;
                 self.as_mut().set_selected_message_id(QString::from(""));
                 self.as_mut().set_current_message_json(QString::from(""));
             }
         }
         let acct = self.selected_account_id().to_string();
-        let fld = self.selected_folder_id().to_string();
-        if !acct.is_empty() && !fld.is_empty() {
-            self.as_mut().reload_messages(&acct, &fld);
+        if !acct.is_empty() {
+            // reload_folders updates both optimistic unread counts AND calls reload_messages once.
+            self.as_mut().reload_folders(&acct);
         }
 
         if should_spawn {
@@ -1692,15 +1970,23 @@ impl qobject::MailController {
                     let action_for_task = next_action.clone();
                     let handle = tokio::spawn(async move {
                         match action_for_task {
-                            PendingActionKind::DeleteMessage { message_id, .. } => {
+                            PendingActionKind::DeleteMessages { items, .. } => {
+                                let ids: Vec<String> =
+                                    items.into_iter().map(|(m, _, _)| m).collect();
                                 svc_task
-                                    .delete_message(&message_id)
+                                    .delete_messages(&ids)
                                     .await
-                                    .map(|moved_to_trash| {
+                                    .map(|(count, moved_to_trash)| {
                                         if moved_to_trash {
-                                            "Message moved to Trash".to_string()
-                                        } else {
+                                            if count == 1 {
+                                                "Message moved to Trash".to_string()
+                                            } else {
+                                                format!("{count} messages moved to Trash")
+                                            }
+                                        } else if count == 1 {
                                             "Message permanently deleted".to_string()
+                                        } else {
+                                            format!("{count} messages permanently deleted")
                                         }
                                     })
                             }
@@ -1716,6 +2002,31 @@ impl qobject::MailController {
                                     String::new()
                                 }
                             }),
+                            PendingActionKind::SetMessagesRead { items, seen, .. } => {
+                                let ids: Vec<String> =
+                                    items.into_iter().map(|(m, _, _, _)| m).collect();
+                                svc_task.set_messages_read(&ids, seen).await.map(|count| {
+                                    if seen {
+                                        format!("Marked {count} message(s) as read")
+                                    } else {
+                                        format!("Marked {count} message(s) as unread")
+                                    }
+                                })
+                            }
+                            PendingActionKind::SetMessagesStarred { items, flagged, .. } => {
+                                let ids: Vec<String> =
+                                    items.into_iter().map(|(m, _, _, _)| m).collect();
+                                svc_task
+                                    .set_messages_starred(&ids, flagged)
+                                    .await
+                                    .map(|count| {
+                                        if flagged {
+                                            format!("Starred {count} message(s)")
+                                        } else {
+                                            format!("Unstarred {count} message(s)")
+                                        }
+                                    })
+                            }
                             PendingActionKind::EmptyTrash { account_id, .. } => {
                                 svc_task.empty_trash(&account_id).await.map(|removed| {
                                     if removed == 0 {
@@ -1755,31 +2066,50 @@ impl qobject::MailController {
                         q.active = None;
                         q.active_abort = None;
                         let (mid, is_del) = match &next_action {
-                            PendingActionKind::DeleteMessage { message_id, .. } => {
-                                let still_del = q.pending.iter().any(|a| {
-                                    matches!(
-                                        a,
-                                        PendingActionKind::DeleteMessage { message_id: m, .. }
-                                        if m == message_id
-                                    )
-                                });
-                                if !still_del {
-                                    q.pending_delete_ids.remove(message_id);
+                            PendingActionKind::DeleteMessages { items, .. } => {
+                                for (m, _, _) in items {
+                                    if !q.pending.iter().any(|a| a.references_delete(m)) {
+                                        q.pending_deletes.remove(m);
+                                    }
                                 }
-                                (message_id.clone(), true)
+                                (String::new(), true)
                             }
-                            PendingActionKind::SetMessageFlags { message_id, .. } => {
-                                let still_flag = q.pending.iter().any(|a| {
-                                    matches!(
-                                        a,
-                                        PendingActionKind::SetMessageFlags { message_id: m, .. }
-                                        if m == message_id
-                                    )
-                                });
-                                if !still_flag {
+                            PendingActionKind::SetMessageFlags {
+                                message_id, flags, ..
+                            } => {
+                                if !q.pending.iter().any(|a| a.references_flag(message_id)) {
                                     q.pending_flag_overrides.remove(message_id);
                                 }
+                                if outcome.is_ok() {
+                                    if let Some((_, was_unread)) =
+                                        q.pending_deletes.get_mut(message_id)
+                                    {
+                                        *was_unread = !flags.seen;
+                                    }
+                                }
                                 (message_id.clone(), false)
+                            }
+                            PendingActionKind::SetMessagesRead { items, seen, .. } => {
+                                for (m, _, _, _) in items {
+                                    if !q.pending.iter().any(|a| a.references_flag(m)) {
+                                        q.pending_flag_overrides.remove(m);
+                                    }
+                                    if outcome.is_ok() {
+                                        if let Some((_, was_unread)) = q.pending_deletes.get_mut(m)
+                                        {
+                                            *was_unread = !*seen;
+                                        }
+                                    }
+                                }
+                                (String::new(), false)
+                            }
+                            PendingActionKind::SetMessagesStarred { items, .. } => {
+                                for (m, _, _, _) in items {
+                                    if !q.pending.iter().any(|a| a.references_flag(m)) {
+                                        q.pending_flag_overrides.remove(m);
+                                    }
+                                }
+                                (String::new(), false)
                             }
                             PendingActionKind::EmptyTrash {
                                 trash_folder_id, ..
@@ -1820,14 +2150,13 @@ impl qobject::MailController {
                                     qobj.as_mut().refresh_cache_stats();
                                 }
                                 let acct = qobj.selected_account_id().to_string();
-                                let fld = qobj.selected_folder_id().to_string();
                                 if !acct.is_empty() {
                                     qobj.as_mut().reload_folders(&acct);
-                                    if !was_delete && !fld.is_empty() {
-                                        qobj.as_mut().reload_messages(&acct, &fld);
-                                        if qobj.selected_message_id().to_string() == finished_mid {
-                                            qobj.as_mut().load_message_detail(&finished_mid, false);
-                                        }
+                                    if !was_delete
+                                        && !finished_mid.is_empty()
+                                        && qobj.selected_message_id().to_string() == finished_mid
+                                    {
+                                        qobj.as_mut().load_message_detail(&finished_mid, false);
                                     }
                                 }
                                 if !done_msg.is_empty() {
@@ -1855,12 +2184,8 @@ impl qobject::MailController {
                                 qobj.as_mut()
                                     .toast_message(QString::from(err_msg.as_str()), true);
                                 let acct = qobj.selected_account_id().to_string();
-                                let fld = qobj.selected_folder_id().to_string();
                                 if !acct.is_empty() {
                                     qobj.as_mut().reload_folders(&acct);
-                                    if !fld.is_empty() {
-                                        qobj.as_mut().reload_messages(&acct, &fld);
-                                    }
                                 }
                             });
                         }

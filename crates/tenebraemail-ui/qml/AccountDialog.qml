@@ -181,9 +181,13 @@ Controls.Dialog {
 
     function applyAutodiscover(settings) {
         if (!settings) return
-        if (settings.incoming_protocol === "pop3") protoCombo.currentIndex = 1
-        else if (settings.incoming_protocol === "jmap") protoCombo.currentIndex = 2
-        else protoCombo.currentIndex = 0
+        if (settings.incoming_protocol === "pop3") {
+            protoCombo.currentIndex = 1
+        } else if (settings.incoming_protocol === "jmap") {
+            protoCombo.currentIndex = 2
+        } else if (!(protoCombo.currentIndex === 2 && settings.jmap_url && settings.jmap_url.length > 0)) {
+            protoCombo.currentIndex = 0
+        }
 
         inHostField.text = settings.incoming_host || ""
         inPortSpin.value = settings.incoming_port || 993
@@ -750,8 +754,14 @@ Controls.Dialog {
                         }
 
                         Controls.Button {
-                            visible: protoCombo.currentIndex === 2 && dlg.editingId.length > 0
-                            text: "Fetch Aliases from JMAP Server (Fastmail)"
+                            visible: dlg.editingId.length > 0 && (
+                                protoCombo.currentIndex === 2
+                                || jmapUrlField.text.trim().length > 0
+                                || inHostField.text.toLowerCase().indexOf("fastmail") >= 0
+                                || smtpHostField.text.toLowerCase().indexOf("fastmail") >= 0
+                                || inHostField.text.toLowerCase().indexOf("messagingengine") >= 0
+                            )
+                            text: "Fetch Aliases from Server (Fastmail / JMAP)"
                             icon.name: "view-refresh"
                             onClicked: controller.syncAccountAliases(dlg.editingId)
                         }
@@ -785,8 +795,11 @@ Controls.Dialog {
 
                         Controls.Label {
                             visible: dlg.aliasesList.length === 0
-                            text: protoCombo.currentIndex === 2
-                                  ? "JMAP accounts (like Fastmail) automatically discover aliases on sync, or you can add aliases manually above."
+                            text: (protoCombo.currentIndex === 2
+                                   || jmapUrlField.text.trim().length > 0
+                                   || inHostField.text.toLowerCase().indexOf("fastmail") >= 0
+                                   || smtpHostField.text.toLowerCase().indexOf("fastmail") >= 0)
+                                  ? "Fastmail / JMAP accounts (including custom domains) automatically discover aliases and wildcard domains on sync, or you can add aliases manually above."
                                   : "Add any email aliases for this account above to choose them in the Composer and auto-select them on Reply."
                             font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
                             opacity: 0.7

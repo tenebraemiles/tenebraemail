@@ -498,8 +498,50 @@ pub async fn update_remote_flags_and_check_status(
     Ok(updated_counts)
 }
 
-/// Moves an IMAP message to `trash_remote_folder` (using RFC 6851 `UID MOVE` with
-/// `UID COPY` + `\Deleted` + `EXPUNGE` fallback), or permanently deletes & expunges it
+/// Adds or removes a single IMAP flag token (`\Seen` or `\Flagged`) across a batch of
+/// UIDs in one IMAP session, then queries authoritative folder counts.
+pub async fn set_remote_flag_batch_and_check_status(
+    account: &AccountConfig,
+    secret: &str,
+    remote_folder: &str,
+    remote_uids: &[String],
+    flag_token: &str,
+    add: bool,
+    status_folders: &[String],
+    strict_tls: bool,
+) -> Result<Vec<(String, u32, u32)>> {
+    if remote_uids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut session = connect_imap(account, secret, strict_tls).await?;
+    session
+        .select(remote_folder)
+        .await
+        .map_err(|e| MailError::Imap(format!("SELECT '{remote_folder}' failed: {e}")))?;
+
+    let op = if add { "+FLAGS.SILENT" } else { "-FLAGS.SILENT" };
+    let query = format!("{op} ({flag_token})");
+    for chunk in remote_uids.chunks(150) {
+        let uid_set = chunk.join(",");
+        let stream = session
+            .uid_store(&uid_set, &query)
+            .await
+            .map_err(|e| MailError::Imap(format!("UID STORE batch failed: {e}")))?;
+        let _: Vec<_> = stream
+            .try_collect()
+            .await
+            .map_err(|e| MailError::Imap(format!("Reading UID STORE response failed: {e}")))?;
+    }
+
+    let updated_counts =
+        collect_status_counts_on_session(&mut session, remote_folder, status_folders).await;
+
+    let _ = session.logout().await;
+    Ok(updated_counts)
+}
+
+/// Moves one or more IMAP messages to `trash_remote_folder` (using RFC 6851 `UID MOVE` with
+/// `UID COPY` + `\Deleted` + `EXPUNGE` fallback), or permanently deletes & expunges them
 /// when `trash_remote_folder` is `None` or equals `remote_folder`.
 pub async fn delete_or_trash_message_and_check_status(
     account: &AccountConfig,
@@ -510,6 +552,32 @@ pub async fn delete_or_trash_message_and_check_status(
     status_folders: &[String],
     strict_tls: bool,
 ) -> Result<Vec<(String, u32, u32)>> {
+    delete_or_trash_messages_and_check_status(
+        account,
+        secret,
+        remote_folder,
+        &[remote_uid.to_string()],
+        trash_remote_folder,
+        status_folders,
+        strict_tls,
+    )
+    .await
+}
+
+/// Moves or permanently deletes a batch of IMAP UIDs in a single TLS session (chunked safely
+/// at 150 UIDs per command), then returns authoritative `(MESSAGES, UNSEEN)` status counts.
+pub async fn delete_or_trash_messages_and_check_status(
+    account: &AccountConfig,
+    secret: &str,
+    remote_folder: &str,
+    remote_uids: &[String],
+    trash_remote_folder: Option<&str>,
+    status_folders: &[String],
+    strict_tls: bool,
+) -> Result<Vec<(String, u32, u32)>> {
+    if remote_uids.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut session = connect_imap(account, secret, strict_tls).await?;
     session
         .select(remote_folder)
@@ -518,37 +586,38 @@ pub async fn delete_or_trash_message_and_check_status(
 
     let move_to_trash = trash_remote_folder.filter(|t| !t.is_empty() && *t != remote_folder);
 
-    if let Some(trash_path) = move_to_trash {
-        // Prefer atomic RFC 6851 UID MOVE (supported by Gmail, Microsoft 365, Fastmail, Dovecot).
-        if let Err(mv_err) = session.uid_mv(remote_uid, trash_path).await {
-            tracing::debug!(
-                "UID MOVE to '{trash_path}' failed ({mv_err}); falling back to UID COPY + EXPUNGE"
-            );
-            session
-                .uid_copy(remote_uid, trash_path)
-                .await
-                .map_err(|e| MailError::Imap(format!("UID COPY to '{trash_path}' failed: {e}")))?;
+    for chunk in remote_uids.chunks(150) {
+        let uid_set = chunk.join(",");
+        if let Some(trash_path) = move_to_trash {
+            if let Err(mv_err) = session.uid_mv(&uid_set, trash_path).await {
+                tracing::debug!(
+                    "UID MOVE batch to '{trash_path}' failed ({mv_err}); falling back to UID COPY + EXPUNGE"
+                );
+                session
+                    .uid_copy(&uid_set, trash_path)
+                    .await
+                    .map_err(|e| MailError::Imap(format!("UID COPY to '{trash_path}' failed: {e}")))?;
+                let stream = session
+                    .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
+                    .await
+                    .map_err(|e| MailError::Imap(format!("UID STORE \\Deleted failed: {e}")))?;
+                let _: Vec<_> = stream
+                    .try_collect()
+                    .await
+                    .map_err(|e| MailError::Imap(format!("Reading UID STORE response failed: {e}")))?;
+                expunge_uid_on_session(&mut session, &uid_set).await?;
+            }
+        } else {
             let stream = session
-                .uid_store(remote_uid, "+FLAGS.SILENT (\\Deleted)")
+                .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
                 .await
                 .map_err(|e| MailError::Imap(format!("UID STORE \\Deleted failed: {e}")))?;
             let _: Vec<_> = stream
                 .try_collect()
                 .await
                 .map_err(|e| MailError::Imap(format!("Reading UID STORE response failed: {e}")))?;
-            expunge_uid_on_session(&mut session, remote_uid).await?;
+            expunge_uid_on_session(&mut session, &uid_set).await?;
         }
-    } else {
-        // Already in Trash or no Trash mailbox exists: permanently delete and expunge.
-        let stream = session
-            .uid_store(remote_uid, "+FLAGS.SILENT (\\Deleted)")
-            .await
-            .map_err(|e| MailError::Imap(format!("UID STORE \\Deleted failed: {e}")))?;
-        let _: Vec<_> = stream
-            .try_collect()
-            .await
-            .map_err(|e| MailError::Imap(format!("Reading UID STORE response failed: {e}")))?;
-        expunge_uid_on_session(&mut session, remote_uid).await?;
     }
 
     let updated_counts =

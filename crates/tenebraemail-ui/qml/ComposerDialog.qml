@@ -34,6 +34,7 @@ Kirigami.ApplicationWindow {
     property string selectedAccountId: ""
     property string selectedFromEmail: ""
     property string selectedFromName: ""
+    property string wildcardDomain: ""
     property bool showCcBcc: false
 
     property var activeAccountObj: {
@@ -55,8 +56,10 @@ Kirigami.ApplicationWindow {
             email: acct.email,
             name: primaryName,
             label: primaryLabel,
-            isAlias: false
+            isAlias: false,
+            isWildcard: false
         })
+        var hasSelected = (selectedFromEmail || "").toLowerCase() === (acct.email || "").toLowerCase()
         if (acct.aliases && acct.aliases.length > 0) {
             for (var i = 0; i < acct.aliases.length; i++) {
                 var al = acct.aliases[i]
@@ -64,14 +67,32 @@ Kirigami.ApplicationWindow {
                 var alName = (al.display_name && al.display_name.trim().length > 0)
                     ? al.display_name.trim()
                     : primaryName
-                var alLabel = (alName.length > 0 ? (alName + " <" + al.email + ">") : al.email) + " (Alias)"
+                var isWc = al.email.indexOf("*@") === 0
+                var suffix = isWc ? " (Wildcard Domain)" : " (Alias)"
+                var alLabel = (alName.length > 0 ? (alName + " <" + al.email + ">") : al.email) + suffix
                 list.push({
                     email: al.email,
                     name: alName,
                     label: alLabel,
-                    isAlias: true
+                    isAlias: true,
+                    isWildcard: isWc
                 })
+                if ((selectedFromEmail || "").toLowerCase() === al.email.toLowerCase()) {
+                    hasSelected = true
+                }
             }
+        }
+        // If replying/composing with a concrete address resolved from a wildcard domain
+        // (e.g. shop@chucrutes.com), show it as an entry so the dropdown displays it cleanly.
+        if (!hasSelected && wildcardDomain.length === 0 && selectedFromEmail && selectedFromEmail.indexOf("@") > 0 && selectedFromEmail.indexOf("*@") !== 0) {
+            var curName = (selectedFromName || primaryName).trim()
+            list.push({
+                email: selectedFromEmail,
+                name: curName,
+                label: (curName.length > 0 ? (curName + " <" + selectedFromEmail + ">") : selectedFromEmail) + " (Custom Alias)",
+                isAlias: true,
+                isWildcard: false
+            })
         }
         return list
     }
@@ -84,6 +105,8 @@ Kirigami.ApplicationWindow {
 
     function selectAccountAndDefaultIdentity(accountId) {
         selectedAccountId = accountId
+        wildcardDomain = ""
+        if (typeof wildcardPrefixField !== "undefined") wildcardPrefixField.text = ""
         var acct = activeAccountObj
         if (acct) {
             selectedFromEmail = acct.email || ""
@@ -107,6 +130,8 @@ Kirigami.ApplicationWindow {
     function openDraft(draft) {
         draftId = draft.id || ""
         selectedAccountId = draft.account_id || (accounts.length > 0 ? accounts[0].id : "")
+        wildcardDomain = ""
+        if (typeof wildcardPrefixField !== "undefined") wildcardPrefixField.text = ""
         if (draft.from && draft.from.address && draft.from.address.length > 0) {
             selectedFromEmail = draft.from.address
             selectedFromName = (draft.from.name || "").trim()
@@ -188,6 +213,18 @@ Kirigami.ApplicationWindow {
     }
 
     function triggerSend(skipAttachmentCheck) {
+        if (wildcardDomain.length > 0) {
+            var pfx = wildcardPrefixField.text.trim()
+            if (pfx.length === 0 || pfx.indexOf("@") >= 0 || pfx.indexOf(" ") >= 0) {
+                composer.showPassiveNotification("Enter an alias address prefix before @" + wildcardDomain, 3500)
+                wildcardPrefixField.forceActiveFocus()
+                return
+            }
+            selectedFromEmail = pfx + "@" + wildcardDomain
+        } else if (selectedFromEmail.indexOf("*@") === 0) {
+            composer.showPassiveNotification("Enter a specific prefix for the wildcard alias before sending", 3500)
+            return
+        }
         var payload = buildDraftPayload()
         if (!skipAttachmentCheck && controller.checkAttachmentReminder(payload)) {
             attachmentReminderDialog.open()
@@ -542,18 +579,53 @@ Kirigami.ApplicationWindow {
                         model: composer.activeIdentities
                         textRole: "label"
                         currentIndex: {
-                            var cur = (composer.selectedFromEmail || "").toLowerCase()
+                            var target = composer.wildcardDomain.length > 0
+                                ? ("*@" + composer.wildcardDomain).toLowerCase()
+                                : (composer.selectedFromEmail || "").toLowerCase()
                             for (var i = 0; i < model.length; i++) {
-                                if ((model[i].email || "").toLowerCase() === cur) return i
+                                if ((model[i].email || "").toLowerCase() === target) return i
                             }
                             return 0
                         }
                         onActivated: function(idx) {
                             if (idx >= 0 && idx < model.length) {
-                                composer.selectedFromEmail = model[idx].email
-                                composer.selectedFromName = model[idx].name
+                                var chosen = model[idx]
+                                composer.selectedFromName = chosen.name
+                                if (chosen.isWildcard && chosen.email.indexOf("*@") === 0) {
+                                    composer.wildcardDomain = chosen.email.slice(2)
+                                    wildcardPrefixField.text = ""
+                                    composer.selectedFromEmail = chosen.email
+                                    wildcardPrefixField.forceActiveFocus()
+                                } else {
+                                    composer.wildcardDomain = ""
+                                    wildcardPrefixField.text = ""
+                                    composer.selectedFromEmail = chosen.email
+                                }
                                 composer.dirty = true
                             }
+                        }
+                    }
+
+                    RowLayout {
+                        visible: composer.wildcardDomain.length > 0
+                        spacing: 2
+                        Controls.TextField {
+                            id: wildcardPrefixField
+                            implicitWidth: 130
+                            placeholderText: "alias"
+                            onTextChanged: {
+                                var pfx = text.trim()
+                                if (composer.wildcardDomain.length > 0) {
+                                    composer.selectedFromEmail = pfx.length > 0
+                                        ? (pfx + "@" + composer.wildcardDomain)
+                                        : ("*@" + composer.wildcardDomain)
+                                    composer.dirty = true
+                                }
+                            }
+                        }
+                        Controls.Label {
+                            text: "@" + composer.wildcardDomain
+                            font.bold: true
                         }
                     }
                 }

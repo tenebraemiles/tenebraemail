@@ -35,12 +35,12 @@
   - **JMAP**: RFC 8620 / RFC 8621 over HTTPS with `/.well-known/jmap` discovery, all-folder sync, automatic sender identity/alias discovery (`Identity/get`), and remote flag/Trash/destroy commits (`Email/set`)
   - **SMTP / Submission**: Implicit TLS (port 465) & STARTTLS (port 587), PLAIN/LOGIN & XOAUTH2
   - **Web Authorization (OAuth 2.0 + PKCE)**: Built-in browser sign-in with automatic token refresh for **Google / Gmail**, **Microsoft / Outlook / Office 365**, and custom OAuth 2.0 providers (plus App Password support for Yahoo, Zoho, AOL, Fastmail, and standard IMAP/POP3/JMAP servers)
-  - **Provider Auto-Discovery**: Built-in provider presets, Mozilla ISPDB lookup, and standard server conventions
+  - **Provider Auto-Discovery**: Built-in provider presets, RFC 6186 / RFC 8314 / RFC 8620 DNS SRV & MX detection for custom domains (e.g. Fastmail, Google Workspace, Microsoft 365, Zoho, iCloud+), domain autoconfig XML, and Mozilla ISPDB lookup
   - **All-Folder Checking & Per-Account Intervals**: Top-left **Get Messages** button (`F5`) checks all folders, alongside configurable per-account automatic check intervals (`1–1440` minutes or manual-only)
 
 - **Sender Aliases & Multi-Account Composing**
   - **Account Picker on New Message**: When multiple accounts are configured, clicking **New Message** lets you pick which account to compose from
-  - **Sender Aliases / Identities**: Automatically discovers aliases on JMAP accounts (such as Fastmail) via `Identity/get`, lets you add/manage custom aliases manually on any account in **Edit Account**, choose any alias in the composer's `From:` selector, and automatically selects the matching alias when replying
+  - **Sender Aliases / Identities**: Automatically discovers aliases and wildcard catch-all domains (`*@domain`) on Fastmail / JMAP accounts (both JMAP and IMAP setups, including custom domains) via `Identity/get`, lets you add/manage custom aliases manually on any account in **Edit Account**, choose or compose from any alias/wildcard domain in the composer's `From:` selector, and automatically selects the matching alias when replying
 
 - **Immediate Action Queue, Multi-Select & Safeguards**
   - **Multi-Message Selection**: Select multiple emails using **`Ctrl+Click`** (toggle individual messages), **`Shift+Click`** / **`Shift+Up/Down`** (contiguous range), **`Ctrl+A`** (select all), and **`Esc`** (clear selection), with a dedicated bulk-actions bar, right-click context menu, and keyboard shortcuts (`Delete`, `Ctrl+M`, `Ctrl+Shift+S`) across all layouts

@@ -123,6 +123,22 @@ pub fn should_warn_missing_attachment(draft: &DraftMessage) -> bool {
     ATTACHMENT_KEYWORDS.iter().any(|kw| typed.contains(kw))
 }
 
+/// Returns true if `alias_pattern` matches `candidate_email` either exactly
+/// (case-insensitive) or via a Fastmail/JMAP catch-all wildcard (`*@example.com`).
+fn alias_matches_address(alias_pattern: &str, candidate_email: &str) -> bool {
+    let pat = alias_pattern.trim();
+    let cand = candidate_email.trim();
+    if pat.eq_ignore_ascii_case(cand) {
+        return true;
+    }
+    if let Some(domain) = pat.strip_prefix("*@") {
+        if let Some((local, cand_domain)) = cand.split_once('@') {
+            return !local.is_empty() && cand_domain.eq_ignore_ascii_case(domain);
+        }
+    }
+    false
+}
+
 /// Builds a `DraftMessage` pre-populated for New, Reply, Reply All, or Forward,
 /// including proper `In-Reply-To`, `References`, attribution, quoting, and signature.
 pub fn prepare_draft(
@@ -134,36 +150,50 @@ pub fn prepare_draft(
 ) -> DraftMessage {
     // When replying/forwarding, automatically select the matching alias if the incoming
     // email was addressed to one of this account's configured/discovered aliases.
-    let matched_alias = original.and_then(|orig| {
-        orig.envelope
-            .to
-            .iter()
-            .chain(orig.envelope.cc.iter())
+    // Prefer exact alias matches first, then fall back to wildcard catch-all aliases (*@domain).
+    let matched_alias: Option<(&crate::config::AccountAlias, String)> = original.and_then(|orig| {
+        let rcpts = || orig.envelope.to.iter().chain(orig.envelope.cc.iter());
+        rcpts()
             .find_map(|rcpt| {
                 account
                     .aliases
                     .iter()
                     .find(|al| al.email.trim().eq_ignore_ascii_case(rcpt.address.trim()))
+                    .map(|al| (al, al.email.clone()))
+            })
+            .or_else(|| {
+                rcpts().find_map(|rcpt| {
+                    account
+                        .aliases
+                        .iter()
+                        .find(|al| {
+                            al.email.trim().starts_with("*@")
+                                && alias_matches_address(&al.email, &rcpt.address)
+                        })
+                        .map(|al| (al, rcpt.address.trim().to_string()))
+                })
             })
     });
 
-    let from_addr = if let Some(al) = matched_alias {
+    let from_addr = if let Some((al, concrete_email)) = &matched_alias {
         let name = if al.display_name.trim().is_empty() {
             account.display_name.clone()
         } else {
             al.display_name.clone()
         };
-        EmailAddress::new(Some(name), al.email.clone())
+        EmailAddress::new(Some(name), concrete_email.clone())
     } else {
         EmailAddress::new(Some(account.display_name.clone()), account.email.clone())
     };
 
     let effective_reply_to = matched_alias
-        .and_then(|al| al.reply_to.clone())
+        .as_ref()
+        .and_then(|(al, _)| al.reply_to.clone())
         .or_else(|| account.reply_to.clone());
 
     let effective_sig_plain = matched_alias
-        .and_then(|al| al.signature_plain.as_deref())
+        .as_ref()
+        .and_then(|(al, _)| al.signature_plain.as_deref())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(account.signature_plain.as_str());
 
@@ -250,13 +280,20 @@ pub fn prepare_draft(
                     .map(|a| a.address.to_ascii_lowercase())
                     .collect();
                 seen.insert(own_email);
+                if let Some(ref chosen) = draft.from {
+                    seen.insert(chosen.address.trim().to_ascii_lowercase());
+                }
                 for al in &account.aliases {
                     seen.insert(al.email.trim().to_ascii_lowercase());
                 }
 
                 for addr in env.to.iter().chain(env.cc.iter()) {
                     let lower = addr.address.to_ascii_lowercase();
-                    if seen.insert(lower) {
+                    let matches_own_alias = account
+                        .aliases
+                        .iter()
+                        .any(|al| alias_matches_address(&al.email, &lower));
+                    if !matches_own_alias && seen.insert(lower) {
                         draft.cc.push(addr.format_display());
                     }
                 }
@@ -697,5 +734,58 @@ mod tests {
         assert!(draft.plain_body.contains("Support Team"));
         assert!(draft.cc.iter().all(|c| !c.contains("support@mydomain.com")));
         assert!(draft.cc.iter().any(|c| c.contains("colleague@org.com")));
+    }
+
+    #[test]
+    fn reply_auto_selects_wildcard_custom_domain_alias() {
+        use crate::config::AccountAlias;
+        use crate::models::{MessageEnvelope, MessageFlags, SecurityMetadata};
+
+        let mut acct = test_account();
+        acct.aliases.push(AccountAlias {
+            email: "*@chucrutes.com".into(),
+            display_name: "Alice Custom".into(),
+            reply_to: None,
+            signature_plain: Some("Chucrutes Sig".into()),
+            jmap_identity_id: Some("id-wc".into()),
+        });
+
+        let orig = MessageDetail {
+            envelope: MessageEnvelope {
+                id: "m2".into(),
+                account_id: acct.id.clone(),
+                folder_id: "f1".into(),
+                remote_uid: "2".into(),
+                message_id_header: Some("<orig2@shop.com>".into()),
+                in_reply_to: None,
+                references: vec![],
+                subject: "Order #123".into(),
+                from: vec![EmailAddress::new(Some("Shop".into()), "orders@shop.com")],
+                to: vec![EmailAddress::new(None, "shop@chucrutes.com")],
+                cc: vec![EmailAddress::new(Some("Friend".into()), "friend@example.org")],
+                reply_to: vec![],
+                date: Utc::now(),
+                snippet: "Thanks".into(),
+                flags: MessageFlags::default(),
+                has_attachments: false,
+                has_body_cached: true,
+                size_bytes: 120,
+                is_pinned: false,
+                security: SecurityMetadata::default(),
+            },
+            text_body: Some("Order confirmed".into()),
+            html_body_sanitized: None,
+            has_blocked_remote_images: false,
+            raw_html_available: false,
+            attachments: vec![],
+        };
+
+        let draft = prepare_draft(ComposeMode::ReplyAll, &acct, Some(&orig), false, false);
+        let from = draft.from.as_ref().unwrap();
+        assert_eq!(from.address, "shop@chucrutes.com");
+        assert_eq!(from.name.as_deref(), Some("Alice Custom"));
+        assert!(draft.plain_body.contains("Chucrutes Sig"));
+        assert!(draft.cc.iter().all(|c| !c.contains("shop@chucrutes.com")));
+        assert!(draft.cc.iter().any(|c| c.contains("friend@example.org")));
     }
 }

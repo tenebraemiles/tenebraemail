@@ -21,16 +21,38 @@ struct JmapSession {
     primary_accounts: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone)]
+enum JmapAuth {
+    Bearer(String),
+    Basic { username: String, password: String },
+}
+
+impl JmapAuth {
+    fn apply(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self {
+            JmapAuth::Bearer(tok) => req.bearer_auth(tok),
+            JmapAuth::Basic { username, password } => req.basic_auth(username, Some(password)),
+        }
+    }
+}
+
+struct JmapSessionInfo {
+    api_url: String,
+    mail_account_id: String,
+    submission_account_id: String,
+    auth: JmapAuth,
+}
+
 fn build_http_client(strict_tls: bool) -> Result<Client> {
     Client::builder()
         .timeout(Duration::from_secs(25))
         .danger_accept_invalid_certs(!strict_tls)
-        .user_agent("TenebraeMail/0.1")
+        .user_agent("TenebraeMail/0.3")
         .build()
         .map_err(|e| MailError::Jmap(format!("Failed to build HTTP client: {e}")))
 }
 
-fn session_url(account: &AccountConfig) -> String {
+pub(crate) fn session_url(account: &AccountConfig) -> String {
     if let Some(ref url) = account.jmap_url {
         if !url.trim().is_empty() {
             return url.trim().to_string();
@@ -39,42 +61,112 @@ fn session_url(account: &AccountConfig) -> String {
     let host = account.incoming_host.trim();
     if host.starts_with("https://") || host.starts_with("http://") {
         host.to_string()
+    } else if crate::protocols::autoconfig::is_fastmail_host(host)
+        || crate::protocols::autoconfig::is_fastmail_host(&account.smtp_host)
+    {
+        "https://api.fastmail.com/jmap/session".to_string()
     } else {
         format!("https://{host}/.well-known/jmap")
     }
+}
+
+/// Builds candidate authentication strategies for JMAP in priority order:
+/// - Fastmail API tokens (`fmu1-...`, `fmo1-...`), OAuth2 tokens, or long bearer tokens try
+///   `Authorization: Bearer` first, then fall back to HTTP Basic Auth.
+/// - Standard App Passwords (e.g. Fastmail 16-char app passwords) try HTTP Basic Auth with
+///   `account.username` (and `account.email` if different) first, then fall back to Bearer.
+fn candidate_jmap_auths(account: &AccountConfig, secret: &str) -> Vec<JmapAuth> {
+    let trimmed = secret.trim();
+    let looks_like_bearer = account.auth_method == crate::models::AuthMethod::OAuth2
+        || trimmed.starts_with("fmu1-")
+        || trimmed.starts_with("fmo1-")
+        || trimmed.starts_with("fm1-")
+        || trimmed.len() > 36;
+
+    let mut basics = Vec::new();
+    let uname = account.username.trim();
+    let email = account.email.trim();
+    if !uname.is_empty() {
+        basics.push(JmapAuth::Basic {
+            username: uname.to_string(),
+            password: secret.to_string(),
+        });
+    }
+    if !email.is_empty() && !email.eq_ignore_ascii_case(uname) {
+        basics.push(JmapAuth::Basic {
+            username: email.to_string(),
+            password: secret.to_string(),
+        });
+    }
+
+    let mut out = Vec::with_capacity(basics.len() + 1);
+    if looks_like_bearer {
+        out.push(JmapAuth::Bearer(secret.to_string()));
+        out.extend(basics);
+    } else {
+        out.extend(basics);
+        out.push(JmapAuth::Bearer(secret.to_string()));
+    }
+    out
 }
 
 async fn discover_session(
     client: &Client,
     account: &AccountConfig,
     token: &str,
-) -> Result<(String, String)> {
+) -> Result<JmapSessionInfo> {
     let url = session_url(account);
-    let resp = client
-        .get(&url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| MailError::Jmap(format!("JMAP session discovery failed: {e}")))?;
+    let auths = candidate_jmap_auths(account, token);
+    let mut last_status = None;
 
-    if !resp.status().is_success() {
-        return Err(MailError::Jmap(format!(
-            "JMAP session endpoint returned HTTP {}",
-            resp.status()
-        )));
+    for auth in auths {
+        let resp = auth
+            .apply(client.get(&url))
+            .send()
+            .await
+            .map_err(|e| MailError::Jmap(format!("JMAP session discovery failed: {e}")))?;
+
+        let status = resp.status();
+        if status.is_success() {
+            let session: JmapSession = resp
+                .json()
+                .await
+                .map_err(|e| MailError::Jmap(format!("Invalid JMAP session JSON: {e}")))?;
+
+            let mail_account_id = session
+                .primary_accounts
+                .get("urn:ietf:params:jmap:mail")
+                .or_else(|| session.primary_accounts.get("urn:ietf:params:jmap:submission"))
+                .cloned()
+                .ok_or_else(|| {
+                    MailError::Jmap("No primary urn:ietf:params:jmap:mail account".into())
+                })?;
+            let submission_account_id = session
+                .primary_accounts
+                .get("urn:ietf:params:jmap:submission")
+                .cloned()
+                .unwrap_or_else(|| mail_account_id.clone());
+
+            return Ok(JmapSessionInfo {
+                api_url: session.api_url,
+                mail_account_id,
+                submission_account_id,
+                auth,
+            });
+        }
+        last_status = Some(status);
+        // Only retry alternate auth mode on HTTP 401/403 Unauthorized/Forbidden.
+        if status != reqwest::StatusCode::UNAUTHORIZED && status != reqwest::StatusCode::FORBIDDEN {
+            break;
+        }
     }
-    let session: JmapSession = resp
-        .json()
-        .await
-        .map_err(|e| MailError::Jmap(format!("Invalid JMAP session JSON: {e}")))?;
 
-    let primary_account_id = session
-        .primary_accounts
-        .get("urn:ietf:params:jmap:mail")
-        .cloned()
-        .ok_or_else(|| MailError::Jmap("No primary urn:ietf:params:jmap:mail account".into()))?;
-
-    Ok((session.api_url, primary_account_id))
+    Err(MailError::Jmap(format!(
+        "JMAP session endpoint returned HTTP {}",
+        last_status
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    )))
 }
 
 pub async fn test_connection(
@@ -83,9 +175,10 @@ pub async fn test_connection(
     strict_tls: bool,
 ) -> Result<String> {
     let client = build_http_client(strict_tls)?;
-    let (api_url, jmap_acct) = discover_session(&client, account, token).await?;
+    let session = discover_session(&client, account, token).await?;
     Ok(format!(
-        "JMAP session authenticated (account {jmap_acct} at {api_url})"
+        "JMAP session authenticated (account {} at {})",
+        session.mail_account_id, session.api_url
     ))
 }
 
@@ -95,18 +188,18 @@ pub async fn list_folders(
     strict_tls: bool,
 ) -> Result<Vec<Folder>> {
     let client = build_http_client(strict_tls)?;
-    let (api_url, jmap_acct) = discover_session(&client, account, token).await?;
+    let session = discover_session(&client, account, token).await?;
 
     let body = json!({
         "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
         "methodCalls": [
-            ["Mailbox/get", { "accountId": jmap_acct, "ids": null }, "m0"]
+            ["Mailbox/get", { "accountId": session.mail_account_id, "ids": null }, "m0"]
         ]
     });
 
-    let resp: Value = client
-        .post(&api_url)
-        .bearer_auth(token)
+    let resp: Value = session
+        .auth
+        .apply(client.post(&session.api_url))
         .json(&body)
         .send()
         .await
@@ -159,19 +252,19 @@ pub async fn fetch_folder_messages(
     strict_tls: bool,
 ) -> Result<Vec<ParsedEmail>> {
     let client = build_http_client(strict_tls)?;
-    let (api_url, jmap_acct) = discover_session(&client, account, token).await?;
+    let session = discover_session(&client, account, token).await?;
 
     let body = json!({
         "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
         "methodCalls": [
             ["Email/query", {
-                "accountId": jmap_acct,
+                "accountId": session.mail_account_id,
                 "filter": { "inMailbox": folder.remote_path },
                 "sort": [{ "property": "receivedAt", "isAscending": false }],
                 "limit": max_fetch
             }, "q0"],
             ["Email/get", {
-                "accountId": jmap_acct,
+                "accountId": session.mail_account_id,
                 "#ids": { "resultOf": "q0", "name": "Email/query", "path": "/ids" },
                 "properties": [
                     "id", "subject", "from", "to", "cc", "replyTo", "receivedAt",
@@ -184,9 +277,9 @@ pub async fn fetch_folder_messages(
         ]
     });
 
-    let resp: Value = client
-        .post(&api_url)
-        .bearer_auth(token)
+    let resp: Value = session
+        .auth
+        .apply(client.post(&session.api_url))
         .json(&body)
         .send()
         .await
@@ -308,14 +401,15 @@ pub async fn fetch_folder_messages(
 }
 
 /// Queries JMAP `Identity/get` (`urn:ietf:params:jmap:submission`) to discover all
-/// sending identities / aliases configured on the account (e.g. Fastmail aliases & custom domains).
+/// sending identities / aliases configured on the account (e.g. Fastmail aliases,
+/// custom domains, and wildcard catch-all `*@domain` identities).
 pub async fn list_identities(
     account: &AccountConfig,
     token: &str,
     strict_tls: bool,
 ) -> Result<Vec<AccountAlias>> {
     let client = build_http_client(strict_tls)?;
-    let (api_url, jmap_acct) = discover_session(&client, account, token).await?;
+    let session = discover_session(&client, account, token).await?;
 
     let body = json!({
         "using": [
@@ -323,20 +417,39 @@ pub async fn list_identities(
             "urn:ietf:params:jmap:submission"
         ],
         "methodCalls": [
-            ["Identity/get", { "accountId": jmap_acct, "ids": null }, "i0"]
+            ["Identity/get", { "accountId": session.submission_account_id, "ids": null }, "i0"]
         ]
     });
 
-    let resp: Value = client
-        .post(&api_url)
-        .bearer_auth(token)
+    let http_resp = session
+        .auth
+        .apply(client.post(&session.api_url))
         .json(&body)
         .send()
         .await
-        .map_err(|e| MailError::Jmap(format!("JMAP Identity/get failed: {e}")))?
+        .map_err(|e| MailError::Jmap(format!("JMAP Identity/get failed: {e}")))?;
+    if !http_resp.status().is_success() {
+        return Err(MailError::Jmap(format!(
+            "JMAP Identity/get returned HTTP {}",
+            http_resp.status()
+        )));
+    }
+    let resp: Value = http_resp
         .json()
         .await
         .map_err(|e| MailError::Jmap(format!("Invalid JMAP Identity/get response: {e}")))?;
+
+    if resp["methodResponses"][0][0].as_str() == Some("error") {
+        let err_type = resp["methodResponses"][0][1]["type"]
+            .as_str()
+            .unwrap_or("unknown");
+        let desc = resp["methodResponses"][0][1]["description"]
+            .as_str()
+            .unwrap_or("");
+        return Err(MailError::Jmap(format!(
+            "JMAP Identity/get error ({err_type}): {desc}"
+        )));
+    }
 
     let list = resp["methodResponses"][0][1]["list"]
         .as_array()
@@ -393,22 +506,40 @@ pub async fn send_email(
     strict_tls: bool,
 ) -> Result<()> {
     let client = build_http_client(strict_tls)?;
-    let (api_url, jmap_acct) = discover_session(&client, account, token).await?;
+    let session = discover_session(&client, account, token).await?;
 
-    // Resolve matching JMAP identityId for the chosen From address / alias.
+    // Resolve matching JMAP identityId for the chosen From address / alias (exact or *@domain wildcard).
     let from_lower = built.from.address.trim().to_ascii_lowercase();
+    let from_domain_wildcard = from_lower
+        .split_once('@')
+        .map(|(_, d)| format!("*@{d}"));
+
     let mut identity_id = account
         .aliases
         .iter()
         .find(|a| a.email.trim().eq_ignore_ascii_case(&from_lower))
+        .or_else(|| {
+            from_domain_wildcard.as_deref().and_then(|wc| {
+                account
+                    .aliases
+                    .iter()
+                    .find(|a| a.email.trim().eq_ignore_ascii_case(wc))
+            })
+        })
         .and_then(|a| a.jmap_identity_id.clone());
 
     if identity_id.is_none() {
         let id_body = json!({
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:submission"],
-            "methodCalls": [["Identity/get", { "accountId": jmap_acct, "ids": null }, "i0"]]
+            "methodCalls": [["Identity/get", { "accountId": session.submission_account_id, "ids": null }, "i0"]]
         });
-        if let Ok(r) = client.post(&api_url).bearer_auth(token).json(&id_body).send().await {
+        if let Ok(r) = session
+            .auth
+            .apply(client.post(&session.api_url))
+            .json(&id_body)
+            .send()
+            .await
+        {
             if let Ok(v) = r.json::<Value>().await {
                 if let Some(arr) = v["methodResponses"][0][1]["list"].as_array() {
                     identity_id = arr
@@ -418,6 +549,16 @@ pub async fn send_email(
                                 .as_str()
                                 .map(|e| e.trim().eq_ignore_ascii_case(&from_lower))
                                 .unwrap_or(false)
+                        })
+                        .or_else(|| {
+                            from_domain_wildcard.as_deref().and_then(|wc| {
+                                arr.iter().find(|item| {
+                                    item["email"]
+                                        .as_str()
+                                        .map(|e| e.trim().eq_ignore_ascii_case(wc))
+                                        .unwrap_or(false)
+                                })
+                            })
                         })
                         .or_else(|| arr.first())
                         .and_then(|item| item["id"].as_str())
@@ -452,7 +593,7 @@ pub async fn send_email(
         ],
         "methodCalls": [
             ["Email/set", {
-                "accountId": jmap_acct,
+                "accountId": session.mail_account_id,
                 "create": {
                     "draft1": {
                         "from": [{ "name": built.from.name, "email": built.from.address }],
@@ -465,7 +606,7 @@ pub async fn send_email(
                 }
             }, "e0"],
             ["EmailSubmission/set", {
-                "accountId": jmap_acct,
+                "accountId": session.submission_account_id,
                 "create": {
                     "sub1": sub_obj
                 }
@@ -473,9 +614,9 @@ pub async fn send_email(
         ]
     });
 
-    let resp = client
-        .post(&api_url)
-        .bearer_auth(token)
+    let resp = session
+        .auth
+        .apply(client.post(&session.api_url))
         .json(&body)
         .send()
         .await
@@ -498,7 +639,7 @@ pub async fn update_message_flags(
     strict_tls: bool,
 ) -> Result<()> {
     let client = build_http_client(strict_tls)?;
-    let (api_url, jmap_acct) = discover_session(&client, account, token).await?;
+    let session = discover_session(&client, account, token).await?;
 
     let mut patch = serde_json::Map::new();
     patch.insert(
@@ -518,7 +659,7 @@ pub async fn update_message_flags(
         "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
         "methodCalls": [
             ["Email/set", {
-                "accountId": jmap_acct,
+                "accountId": session.mail_account_id,
                 "update": {
                     email_id: Value::Object(patch)
                 }
@@ -526,9 +667,9 @@ pub async fn update_message_flags(
         ]
     });
 
-    let resp = client
-        .post(&api_url)
-        .bearer_auth(token)
+    let resp = session
+        .auth
+        .apply(client.post(&session.api_url))
         .json(&body)
         .send()
         .await
@@ -556,6 +697,56 @@ pub async fn update_message_flags(
     Ok(())
 }
 
+/// Sets or clears a single JMAP keyword (e.g. `"$seen"` or `"$flagged"`) across a batch of emails.
+pub async fn set_messages_keyword(
+    account: &AccountConfig,
+    token: &str,
+    email_ids: &[String],
+    keyword: &str,
+    enabled: bool,
+    strict_tls: bool,
+) -> Result<()> {
+    if email_ids.is_empty() {
+        return Ok(());
+    }
+    let client = build_http_client(strict_tls)?;
+    let session = discover_session(&client, account, token).await?;
+    let patch_key = format!("keywords/{keyword}");
+    let patch_val = if enabled { json!(true) } else { Value::Null };
+
+    for chunk in email_ids.chunks(200) {
+        let mut updates = serde_json::Map::new();
+        for id in chunk {
+            let mut patch = serde_json::Map::new();
+            patch.insert(patch_key.clone(), patch_val.clone());
+            updates.insert(id.clone(), Value::Object(patch));
+        }
+        let body = json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": [
+                ["Email/set", {
+                    "accountId": session.mail_account_id,
+                    "update": Value::Object(updates)
+                }, "u0"]
+            ]
+        });
+        let resp = session
+            .auth
+            .apply(client.post(&session.api_url))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| MailError::Jmap(format!("JMAP Email/set batch flags failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(MailError::Jmap(format!(
+                "JMAP Email/set batch flags returned HTTP {}",
+                resp.status()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Moves a JMAP email into `trash_mailbox_id` (if provided) or permanently destroys it via `Email/set`.
 pub async fn delete_or_trash_message(
     account: &AccountConfig,
@@ -564,70 +755,95 @@ pub async fn delete_or_trash_message(
     trash_mailbox_id: Option<&str>,
     strict_tls: bool,
 ) -> Result<()> {
-    let client = build_http_client(strict_tls)?;
-    let (api_url, jmap_acct) = discover_session(&client, account, token).await?;
+    delete_or_trash_messages(
+        account,
+        token,
+        &[email_id.to_string()],
+        trash_mailbox_id,
+        strict_tls,
+    )
+    .await
+}
 
-    let call_args = if let Some(trash_id) = trash_mailbox_id.filter(|s| !s.is_empty()) {
-        json!({
-            "accountId": jmap_acct,
-            "update": {
-                email_id: {
-                    "mailboxIds": {
-                        trash_id: true
-                    }
-                }
-            }
-        })
-    } else {
-        json!({
-            "accountId": jmap_acct,
-            "destroy": [email_id]
-        })
-    };
-
-    let body = json!({
-        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-        "methodCalls": [
-            ["Email/set", call_args, "d0"]
-        ]
-    });
-
-    let resp = client
-        .post(&api_url)
-        .bearer_auth(token)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| MailError::Jmap(format!("JMAP Email/set delete failed: {e}")))?;
-    if !resp.status().is_success() {
-        return Err(MailError::Jmap(format!(
-            "JMAP Email/set delete returned HTTP {}",
-            resp.status()
-        )));
+/// Moves a batch of JMAP emails into `trash_mailbox_id` (if provided) or permanently destroys them.
+pub async fn delete_or_trash_messages(
+    account: &AccountConfig,
+    token: &str,
+    email_ids: &[String],
+    trash_mailbox_id: Option<&str>,
+    strict_tls: bool,
+) -> Result<()> {
+    if email_ids.is_empty() {
+        return Ok(());
     }
-    let json_resp: Value = resp
-        .json()
-        .await
-        .map_err(|e| MailError::Jmap(format!("Invalid JMAP Email/set JSON: {e}")))?;
-    if let Some(first_resp) = json_resp["methodResponses"]
-        .as_array()
-        .and_then(|arr| arr.first())
-    {
-        if let Some(err_obj) = first_resp[1]["notUpdated"]
-            .as_object()
-            .and_then(|m| m.get(email_id))
-        {
+    let client = build_http_client(strict_tls)?;
+    let session = discover_session(&client, account, token).await?;
+    let trash_opt = trash_mailbox_id.filter(|s| !s.is_empty());
+
+    for chunk in email_ids.chunks(200) {
+        let call_args = if let Some(trash_id) = trash_opt {
+            let mut updates = serde_json::Map::new();
+            for id in chunk {
+                updates.insert(
+                    id.clone(),
+                    json!({ "mailboxIds": { trash_id: true } }),
+                );
+            }
+            json!({
+                "accountId": session.mail_account_id,
+                "update": Value::Object(updates)
+            })
+        } else {
+            json!({
+                "accountId": session.mail_account_id,
+                "destroy": chunk
+            })
+        };
+
+        let body = json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": [
+                ["Email/set", call_args, "d0"]
+            ]
+        });
+
+        let resp = session
+            .auth
+            .apply(client.post(&session.api_url))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| MailError::Jmap(format!("JMAP Email/set delete failed: {e}")))?;
+        if !resp.status().is_success() {
             return Err(MailError::Jmap(format!(
-                "JMAP server failed to move message to Trash: {err_obj}"
+                "JMAP Email/set delete returned HTTP {}",
+                resp.status()
             )));
         }
-        if let Some(err_obj) = first_resp[1]["notDestroyed"]
-            .as_object()
-            .and_then(|m| m.get(email_id))
+        let json_resp: Value = resp
+            .json()
+            .await
+            .map_err(|e| MailError::Jmap(format!("Invalid JMAP Email/set JSON: {e}")))?;
+        if let Some(first_resp) = json_resp["methodResponses"]
+            .as_array()
+            .and_then(|arr| arr.first())
         {
-            return Err(MailError::Jmap(format!(
-                "JMAP server failed to destroy message: {err_obj}"
-            )));
+            if let Some(not_upd) = first_resp[1]["notUpdated"].as_object() {
+                if !not_upd.is_empty() {
+                    return Err(MailError::Jmap(format!(
+                        "JMAP server failed to move {} message(s) to Trash",
+                        not_upd.len()
+                    )));
+                }
+            }
+            if let Some(not_des) = first_resp[1]["notDestroyed"].as_object() {
+                if !not_des.is_empty() {
+                    return Err(MailError::Jmap(format!(
+                        "JMAP server failed to destroy {} message(s)",
+                        not_des.len()
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -641,7 +857,7 @@ pub async fn empty_mailbox(
     strict_tls: bool,
 ) -> Result<usize> {
     let client = build_http_client(strict_tls)?;
-    let (api_url, jmap_acct) = discover_session(&client, account, token).await?;
+    let session = discover_session(&client, account, token).await?;
 
     let mut total_destroyed = 0usize;
     loop {
@@ -649,16 +865,16 @@ pub async fn empty_mailbox(
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
             "methodCalls": [
                 ["Email/query", {
-                    "accountId": jmap_acct,
+                    "accountId": session.mail_account_id,
                     "filter": { "inMailbox": mailbox_id },
                     "limit": 250
                 }, "q0"]
             ]
         });
 
-        let resp = client
-            .post(&api_url)
-            .bearer_auth(token)
+        let resp = session
+            .auth
+            .apply(client.post(&session.api_url))
             .json(&query_body)
             .send()
             .await
@@ -694,14 +910,14 @@ pub async fn empty_mailbox(
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
             "methodCalls": [
                 ["Email/set", {
-                    "accountId": jmap_acct,
+                    "accountId": session.mail_account_id,
                     "destroy": ids
                 }, "d0"]
             ]
         });
-        let del_resp = client
-            .post(&api_url)
-            .bearer_auth(token)
+        let del_resp = session
+            .auth
+            .apply(client.post(&session.api_url))
             .json(&destroy_body)
             .send()
             .await
