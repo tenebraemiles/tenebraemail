@@ -1,6 +1,6 @@
 use crate::cache::{CachedBodyPayload, EncryptedCache};
 use crate::composer::{
-    build_rfc5322_message, draft_attachment_from_path, prepare_draft,
+    build_rfc5322_draft_bytes, build_rfc5322_message, draft_attachment_from_path, prepare_draft,
     should_warn_missing_attachment, ComposeMode,
 };
 use crate::config::{
@@ -517,21 +517,17 @@ impl MailService {
                     },
                 )
                 .await?;
-                cache.sync_remote_folder_list(&account.id, &remote_folders)?;
-                for m in msgs {
-                    cache.upsert_message(
-                        &m.envelope,
-                        Some(&m.body),
-                        &m.attachments,
-                        cache_atts,
-                        max_att_bytes,
-                    )?;
-                    fetched_count += 1;
-                }
-                // Apply authoritative server (MESSAGES, UNSEEN) counts from STATUS across all folders.
-                for (folder_id, total, unseen) in status_counts {
-                    let _ = cache.set_folder_counts(&folder_id, total, unseen);
-                }
+                let cache_w = cache.clone();
+                let acct_id_w = account.id.clone();
+                let inserted = tokio::task::spawn_blocking(move || -> Result<usize> {
+                    cache_w.sync_remote_folder_list(&acct_id_w, &remote_folders)?;
+                    let n = cache_w.upsert_messages_batch(&msgs, cache_atts, max_att_bytes)?;
+                    cache_w.set_folder_counts_batch(&status_counts)?;
+                    Ok(n)
+                })
+                .await
+                .map_err(|e| MailError::Cache(format!("Cache write task failed: {e}")))??;
+                fetched_count += inserted;
                 // For IMAP accounts hosted on a JMAP-capable provider (e.g. Fastmail custom domains),
                 // automatically discover sending identities / aliases via JMAP Identity/get.
                 if let Some(jmap_url) = Self::static_jmap_url_for_account(&account) {
@@ -577,21 +573,32 @@ impl MailService {
                 )
                 .await?;
 
-                for (uidl, m) in fetched {
-                    cache.upsert_message(
-                        &m.envelope,
-                        Some(&m.body),
-                        &m.attachments,
-                        cache_atts,
-                        max_att_bytes,
-                    )?;
-                    cache.mark_pop3_uidl_seen(&account.id, &uidl)?;
-                    fetched_count += 1;
-                }
+                let (uidls, parsed_msgs): (Vec<String>, Vec<_>) = fetched.into_iter().unzip();
+                let cache_w = cache.clone();
+                let acct_id_w = account.id.clone();
+                let inserted = tokio::task::spawn_blocking(move || -> Result<usize> {
+                    let n =
+                        cache_w.upsert_messages_batch(&parsed_msgs, cache_atts, max_att_bytes)?;
+                    for uidl in uidls {
+                        cache_w.mark_pop3_uidl_seen(&acct_id_w, &uidl)?;
+                    }
+                    Ok(n)
+                })
+                .await
+                .map_err(|e| MailError::Cache(format!("Cache write task failed: {e}")))??;
+                fetched_count += inserted;
             }
             IncomingProtocol::Jmap => {
                 let remote_folders = jmap::list_folders(&account, &secret, strict_tls).await?;
-                cache.sync_remote_folder_list(&account.id, &remote_folders)?;
+                {
+                    let cache_w = cache.clone();
+                    let acct_id_w = account.id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        cache_w.sync_remote_folder_list(&acct_id_w, &remote_folders)
+                    })
+                    .await
+                    .map_err(|e| MailError::Cache(format!("Cache write task failed: {e}")))??;
+                }
                 // Automatically discover JMAP sender identities / aliases (e.g. Fastmail).
                 match jmap::list_identities(&account, &secret, strict_tls).await {
                     Ok(remote_aliases) => {
@@ -624,16 +631,15 @@ impl MailService {
                     .await
                     {
                         Ok(msgs) => {
-                            for m in msgs {
-                                cache.upsert_message(
-                                    &m.envelope,
-                                    Some(&m.body),
-                                    &m.attachments,
-                                    cache_atts,
-                                    max_att_bytes,
-                                )?;
-                                fetched_count += 1;
-                            }
+                            let cache_w = cache.clone();
+                            let inserted = tokio::task::spawn_blocking(move || {
+                                cache_w.upsert_messages_batch(&msgs, cache_atts, max_att_bytes)
+                            })
+                            .await
+                            .map_err(|e| {
+                                MailError::Cache(format!("Cache write task failed: {e}"))
+                            })??;
+                            fetched_count += inserted;
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -697,18 +703,117 @@ impl MailService {
             IncomingProtocol::Pop3 => return Ok(0),
         };
 
-        let mut count = 0usize;
-        for m in msgs {
-            cache.upsert_message(
-                &m.envelope,
-                Some(&m.body),
-                &m.attachments,
-                cache_atts,
-                max_att_bytes,
-            )?;
-            count += 1;
-        }
+        let cache_w = cache.clone();
+        let count = tokio::task::spawn_blocking(move || {
+            cache_w.upsert_messages_batch(&msgs, cache_atts, max_att_bytes)
+        })
+        .await
+        .map_err(|e| MailError::Cache(format!("Cache write task failed: {e}")))??;
         Ok(count)
+    }
+
+    /// Returns how many messages are currently cached locally for `(account_id, folder_id)`.
+    pub fn count_folder_messages(&self, account_id: &str, folder_id: &str) -> Result<u32> {
+        self.require_cache()?
+            .count_folder_messages(account_id, folder_id)
+    }
+
+    /// Fetches the next page of older messages from the remote server (IMAP or JMAP) when the
+    /// user scrolls near the bottom of the message list, storing them in the encrypted cache.
+    ///
+    /// Returns `(newly_cached_count, has_more_older_on_server)`.
+    pub async fn fetch_older_folder_messages(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+        already_loaded: usize,
+        page_size: usize,
+    ) -> Result<(usize, bool)> {
+        if account_id == LOCAL_WELCOME_ACCOUNT_ID || folder_id.is_empty() || page_size == 0 {
+            return Ok((0, false));
+        }
+        let cfg = self.config_snapshot();
+        let Some(account) = cfg.find_account(account_id).cloned() else {
+            return Ok((0, false));
+        };
+        let cache = self.require_cache()?;
+        let Some(folder) = cache
+            .list_folders(account_id)?
+            .into_iter()
+            .find(|f| f.id == folder_id && f.selectable)
+        else {
+            return Ok((0, false));
+        };
+        let strict_tls = cfg.security.strict_tls;
+        let cache_atts = cfg.cache.cache_attachments;
+        let max_att_bytes = cfg.cache.max_single_attachment_mb * 1024 * 1024;
+
+        match account.incoming_protocol {
+            IncomingProtocol::Pop3 => Ok((0, false)),
+            IncomingProtocol::Imap => {
+                let secret = self.resolve_account_secret(&account).await?;
+                let lowest_uid = cache.lowest_numeric_uid(&account.id, &folder.id)?;
+                let (msgs, has_more) = match lowest_uid {
+                    Some(uid) if uid > 1 => {
+                        imap::fetch_older_folder_messages(
+                            &account,
+                            &secret,
+                            &folder,
+                            uid,
+                            page_size,
+                            strict_tls,
+                        )
+                        .await?
+                    }
+                    Some(_) => (Vec::new(), false),
+                    None => {
+                        let initial = imap::fetch_folder_messages(
+                            &account,
+                            &secret,
+                            &folder,
+                            0,
+                            page_size,
+                            strict_tls,
+                        )
+                        .await?;
+                        let more = initial.len() >= page_size;
+                        (initial, more)
+                    }
+                };
+                if msgs.is_empty() {
+                    return Ok((0, false));
+                }
+                let cache_w = cache.clone();
+                let count = tokio::task::spawn_blocking(move || {
+                    cache_w.upsert_messages_batch(&msgs, cache_atts, max_att_bytes)
+                })
+                .await
+                .map_err(|e| MailError::Cache(format!("Cache write task failed: {e}")))??;
+                Ok((count, has_more))
+            }
+            IncomingProtocol::Jmap => {
+                let secret = self.resolve_account_secret(&account).await?;
+                let (msgs, has_more) = jmap::fetch_folder_messages_page(
+                    &account,
+                    &secret,
+                    &folder,
+                    already_loaded,
+                    page_size,
+                    strict_tls,
+                )
+                .await?;
+                if msgs.is_empty() {
+                    return Ok((0, false));
+                }
+                let cache_w = cache.clone();
+                let count = tokio::task::spawn_blocking(move || {
+                    cache_w.upsert_messages_batch(&msgs, cache_atts, max_att_bytes)
+                })
+                .await
+                .map_err(|e| MailError::Cache(format!("Cache write task failed: {e}")))??;
+                Ok((count, has_more))
+            }
+        }
     }
 
     // --- Messages & Attachments ---
@@ -1257,6 +1362,199 @@ impl MailService {
         Ok((total_deleted, any_moved_to_trash))
     }
 
+    /// Moves a batch of messages to `target_folder_id` on the remote server (IMAP `UID MOVE` /
+    /// JMAP `Email/set`) and in the local encrypted cache in a single session per source folder.
+    ///
+    /// Returns the number of moved messages.
+    pub async fn move_messages(
+        &self,
+        message_ids: &[String],
+        target_folder_id: &str,
+    ) -> Result<usize> {
+        if message_ids.is_empty() || target_folder_id.is_empty() {
+            return Ok(0);
+        }
+        let cache = self.require_cache()?;
+        let metas = cache.get_messages_meta_batch(message_ids)?;
+        if metas.is_empty() {
+            return Ok(0);
+        }
+
+        let mut groups: std::collections::BTreeMap<(String, String), Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
+        for (mid, acct_id, fld_id, uid, _flags) in metas {
+            if fld_id == target_folder_id {
+                continue;
+            }
+            groups
+                .entry((acct_id, fld_id))
+                .or_default()
+                .push((mid, uid));
+        }
+
+        if groups.is_empty() {
+            return Ok(0);
+        }
+
+        let cfg = self.config_snapshot();
+        let mut total_moved = 0usize;
+
+        for ((acct_id, fld_id), items) in groups {
+            let group_mids: Vec<String> = items.iter().map(|(m, _)| m.clone()).collect();
+            let group_uids: Vec<String> = items.iter().map(|(_, u)| u.clone()).collect();
+            let folders = cache.list_folders(&acct_id)?;
+            let Some(target_folder) = folders
+                .iter()
+                .find(|f| f.id == target_folder_id && f.selectable)
+                .cloned()
+            else {
+                return Err(MailError::NotFound(format!(
+                    "Target folder '{target_folder_id}' not found or not selectable"
+                )));
+            };
+
+            let Some(account) = cfg.find_account(&acct_id).cloned() else {
+                cache.move_messages(&group_mids, &target_folder.id)?;
+                total_moved += group_mids.len();
+                continue;
+            };
+
+            match account.incoming_protocol {
+                IncomingProtocol::Imap => {
+                    let secret = self.resolve_account_secret(&account).await?;
+                    let remote_folder = folders
+                        .iter()
+                        .find(|f| f.id == fld_id)
+                        .map(|f| f.remote_path.clone())
+                        .unwrap_or_else(|| "INBOX".to_string());
+
+                    let is_gmail = Self::is_gmail_account(&account, &folders);
+                    let mut status_targets: Vec<(String, String)> = Vec::new();
+                    status_targets.push((fld_id.clone(), remote_folder.clone()));
+                    if target_folder.remote_path != remote_folder {
+                        status_targets
+                            .push((target_folder.id.clone(), target_folder.remote_path.clone()));
+                    }
+                    if is_gmail {
+                        for f in &folders {
+                            if !f.selectable {
+                                continue;
+                            }
+                            let is_all_mail = f.role == FolderRole::Archive
+                                || f.remote_path.to_ascii_lowercase().contains("all mail")
+                                || f.remote_path.to_ascii_lowercase().contains("todos");
+                            let is_inbox = f.role == FolderRole::Inbox;
+                            if (is_all_mail || is_inbox)
+                                && !status_targets.iter().any(|(_, rp)| rp == &f.remote_path)
+                            {
+                                status_targets.push((f.id.clone(), f.remote_path.clone()));
+                            }
+                        }
+                    }
+                    let remote_status_paths: Vec<String> =
+                        status_targets.iter().map(|(_, rp)| rp.clone()).collect();
+
+                    let updated_counts = imap::move_messages_and_check_status(
+                        &account,
+                        &secret,
+                        &remote_folder,
+                        &group_uids,
+                        &target_folder.remote_path,
+                        &remote_status_paths,
+                        cfg.security.strict_tls,
+                    )
+                    .await?;
+
+                    // Remove local copies from source (and Gmail non-target siblings if moving
+                    // to Spam/Trash) so next folder view reflects authoritative remote UIDs.
+                    if is_gmail
+                        && matches!(target_folder.role, FolderRole::Junk | FolderRole::Trash)
+                    {
+                        cache.delete_messages_and_siblings(
+                            &group_mids,
+                            true,
+                            Some(&target_folder.id),
+                        )?;
+                    } else {
+                        cache.move_messages(&group_mids, &target_folder.id)?;
+                    }
+
+                    let batch_counts: Vec<(String, u32, u32)> = updated_counts
+                        .into_iter()
+                        .filter_map(|(remote_path, total, unseen)| {
+                            status_targets
+                                .iter()
+                                .find(|(_, rp)| rp == &remote_path)
+                                .map(|(fid, _)| (fid.clone(), total, unseen))
+                        })
+                        .collect();
+                    let _ = cache.set_folder_counts_batch(&batch_counts);
+                }
+                IncomingProtocol::Jmap => {
+                    let secret = self.resolve_account_secret(&account).await?;
+                    jmap::move_messages(
+                        &account,
+                        &secret,
+                        &group_uids,
+                        &target_folder.remote_path,
+                        cfg.security.strict_tls,
+                    )
+                    .await?;
+                    cache.move_messages(&group_mids, &target_folder.id)?;
+                }
+                IncomingProtocol::Pop3 => {
+                    cache.move_messages(&group_mids, &target_folder.id)?;
+                }
+            }
+
+            total_moved += group_mids.len();
+        }
+
+        Ok(total_moved)
+    }
+
+    /// Marks one or more messages as Spam/Junk by moving them to the account's Junk/Spam folder
+    /// (or back to Inbox if they are already in Spam/Junk).
+    /// Returns `(moved_count, target_folder_name)`.
+    pub async fn mark_messages_as_spam(&self, message_ids: &[String]) -> Result<(usize, String)> {
+        if message_ids.is_empty() {
+            return Ok((0, String::new()));
+        }
+        let cache = self.require_cache()?;
+        let metas = cache.get_messages_meta_batch(message_ids)?;
+        let Some((_, acct_id, src_fld_id, _, _)) = metas.first() else {
+            return Ok((0, String::new()));
+        };
+        let folders = cache.list_folders(acct_id)?;
+        let junk_folder = folders
+            .iter()
+            .find(|f| f.role == FolderRole::Junk && f.selectable)
+            .or_else(|| folders.iter().find(|f| f.role == FolderRole::Junk))
+            .cloned();
+
+        let in_junk = junk_folder
+            .as_ref()
+            .map(|j| j.id == *src_fld_id)
+            .unwrap_or(false);
+
+        let target = if in_junk {
+            folders
+                .iter()
+                .find(|f| f.role == FolderRole::Inbox && f.selectable)
+                .cloned()
+                .ok_or_else(|| MailError::NotFound("Inbox folder not found".to_string()))?
+        } else {
+            junk_folder.ok_or_else(|| {
+                MailError::NotFound(
+                    "No Spam / Junk folder found for this account".to_string(),
+                )
+            })?
+        };
+
+        let moved = self.move_messages(message_ids, &target.id).await?;
+        Ok((moved, target.name))
+    }
+
     /// Permanently empties the account's Trash folder on the remote server (IMAP/JMAP/POP3)
     /// and clears all locally cached Trash messages. Returns the number of removed messages.
     pub async fn empty_trash(&self, account_id: &str) -> Result<usize> {
@@ -1431,9 +1729,155 @@ impl MailService {
         if draft.id.trim().is_empty() {
             draft.id = uuid::Uuid::new_v4().to_string();
         }
+        let cache = self.require_cache()?;
+        // Preserve any already-known `remote_draft_uid` when the UI sends back a draft payload
+        // that doesn't carry the server-assigned UID.
+        if draft.remote_draft_uid.is_none() {
+            if let Ok(Some(existing)) = cache.get_draft(&draft.id) {
+                draft.remote_draft_uid = existing.remote_draft_uid;
+            }
+        }
         draft.updated_at = Utc::now();
-        self.require_cache()?.save_draft(&draft)?;
+        cache.save_draft(&draft)?;
         Ok(draft)
+    }
+
+    /// Saves a draft remotely to the account's `Drafts` folder (IMAP `APPEND (\Draft \Seen)` or
+    /// JMAP `Email/set` with `$draft`), replacing any previous remote draft copy cleanly.
+    pub async fn sync_draft_remote(&self, draft_id: &str) -> Result<Option<String>> {
+        let cache = self.require_cache()?;
+        let Some(mut draft) = cache.get_draft(draft_id)? else {
+            return Ok(None);
+        };
+        if draft.account_id == LOCAL_WELCOME_ACCOUNT_ID || draft.account_id.is_empty() {
+            return Ok(None);
+        }
+        let cfg = self.config_snapshot();
+        let Some(account) = cfg.find_account(&draft.account_id).cloned() else {
+            return Ok(None);
+        };
+        let folders = cache.ensure_default_folders(&account.id)?;
+        let Some(drafts_folder) = folders
+            .iter()
+            .find(|f| f.role == FolderRole::Drafts && f.selectable)
+            .or_else(|| folders.iter().find(|f| f.role == FolderRole::Drafts))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+
+        let strict_tls = cfg.security.strict_tls;
+        match account.incoming_protocol {
+            IncomingProtocol::Imap => {
+                let secret = self.resolve_account_secret(&account).await?;
+                let raw = build_rfc5322_draft_bytes(&draft, &account)?;
+                let (new_uid, counts) = imap::save_remote_draft(
+                    &account,
+                    &secret,
+                    &drafts_folder.remote_path,
+                    &draft.id,
+                    &raw,
+                    draft.remote_draft_uid.as_deref(),
+                    strict_tls,
+                )
+                .await?;
+                if new_uid.is_some() {
+                    draft.remote_draft_uid = new_uid.clone();
+                    let _ = cache.save_draft(&draft);
+                }
+                let batch_counts: Vec<(String, u32, u32)> = counts
+                    .into_iter()
+                    .filter(|(rp, _, _)| rp == &drafts_folder.remote_path)
+                    .map(|(_, total, unseen)| (drafts_folder.id.clone(), total, unseen))
+                    .collect();
+                let _ = cache.set_folder_counts_batch(&batch_counts);
+                Ok(new_uid)
+            }
+            IncomingProtocol::Jmap => {
+                let secret = self.resolve_account_secret(&account).await?;
+                let new_id = jmap::save_remote_draft(
+                    &account,
+                    &secret,
+                    &drafts_folder.remote_path,
+                    &draft,
+                    draft.remote_draft_uid.as_deref(),
+                    strict_tls,
+                )
+                .await?;
+                draft.remote_draft_uid = Some(new_id.clone());
+                let _ = cache.save_draft(&draft);
+                Ok(Some(new_id))
+            }
+            IncomingProtocol::Pop3 => Ok(None),
+        }
+    }
+
+    /// Removes a draft both from the encrypted local store and from the account's remote Drafts folder.
+    pub async fn delete_draft_and_remote(&self, draft_id: &str) -> Result<()> {
+        let cache = self.require_cache()?;
+        let existing = cache.get_draft(draft_id)?;
+        cache.delete_draft(draft_id)?;
+
+        let Some(draft) = existing else {
+            return Ok(());
+        };
+        self.delete_remote_draft_copy(&draft).await
+    }
+
+    async fn delete_remote_draft_copy(&self, draft: &DraftMessage) -> Result<()> {
+        if draft.account_id == LOCAL_WELCOME_ACCOUNT_ID || draft.account_id.is_empty() {
+            return Ok(());
+        }
+        let cfg = self.config_snapshot();
+        let Some(account) = cfg.find_account(&draft.account_id).cloned() else {
+            return Ok(());
+        };
+        let cache = self.require_cache()?;
+        let folders = cache.list_folders(&account.id)?;
+        let Some(drafts_folder) = folders
+            .iter()
+            .find(|f| f.role == FolderRole::Drafts && f.selectable)
+            .or_else(|| folders.iter().find(|f| f.role == FolderRole::Drafts))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let strict_tls = cfg.security.strict_tls;
+        match account.incoming_protocol {
+            IncomingProtocol::Imap => {
+                let secret = self.resolve_account_secret(&account).await?;
+                let counts = imap::delete_remote_draft(
+                    &account,
+                    &secret,
+                    &drafts_folder.remote_path,
+                    &draft.id,
+                    draft.remote_draft_uid.as_deref(),
+                    strict_tls,
+                )
+                .await?;
+                let batch_counts: Vec<(String, u32, u32)> = counts
+                    .into_iter()
+                    .filter(|(rp, _, _)| rp == &drafts_folder.remote_path)
+                    .map(|(_, total, unseen)| (drafts_folder.id.clone(), total, unseen))
+                    .collect();
+                let _ = cache.set_folder_counts_batch(&batch_counts);
+            }
+            IncomingProtocol::Jmap => {
+                if let Some(ref uid) = draft.remote_draft_uid {
+                    let secret = self.resolve_account_secret(&account).await?;
+                    let _ = jmap::delete_or_trash_message(
+                        &account,
+                        &secret,
+                        uid,
+                        None,
+                        strict_tls,
+                    )
+                    .await;
+                }
+            }
+            IncomingProtocol::Pop3 => {}
+        }
+        Ok(())
     }
 
     pub fn list_drafts(&self, account_id: Option<&str>) -> Result<Vec<DraftMessage>> {
@@ -1446,6 +1890,22 @@ impl MailService {
 
     pub fn autocomplete_contacts(&self, prefix: &str, limit: usize) -> Result<Vec<Contact>> {
         self.require_cache()?.search_contacts(prefix, limit)
+    }
+
+    /// Validates that a draft has an account and valid recipients/headers/attachments before
+    /// staging a delayed send (so validation errors surface immediately inside the composer).
+    pub fn validate_draft_for_send(&self, draft: &DraftMessage) -> Result<()> {
+        let cfg = self.config_snapshot();
+        let account = cfg
+            .find_account(&draft.account_id)
+            .cloned()
+            .ok_or_else(|| {
+                MailError::Validation(
+                    "Please configure a mail account before sending messages".to_string(),
+                )
+            })?;
+        let _ = build_rfc5322_message(draft, &account)?;
+        Ok(())
     }
 
     /// Validates, builds, and sends a composed draft over SMTP (or JMAP), archives a copy
@@ -1527,7 +1987,11 @@ impl MailService {
             for r in &built.recipients {
                 let _ = cache.record_contact(r.name.as_deref(), &r.address);
             }
+            let stored_draft = cache.get_draft(&draft.id).ok().flatten();
             let _ = cache.delete_draft(&draft.id);
+            if let Some(ref d) = stored_draft {
+                let _ = self.delete_remote_draft_copy(d).await;
+            }
         }
 
         Ok(built.message_id)
@@ -1603,7 +2067,12 @@ impl MailService {
         theme::resolve_active_theme(&self.paths.themes_dir, &cfg.appearance)
     }
 
-    pub fn update_appearance_config(&self, appearance: AppearanceConfig) -> Result<ThemeDefinition> {
+    pub fn update_appearance_config(
+        &self,
+        mut appearance: AppearanceConfig,
+    ) -> Result<ThemeDefinition> {
+        appearance.undo_delay_secs =
+            AppearanceConfig::clamp_undo_delay_secs(appearance.undo_delay_secs);
         {
             let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
             cfg.appearance = appearance.clone();

@@ -376,6 +376,19 @@ pub struct AppearanceConfig {
     /// Global master toggle for desktop new-mail notifications across all accounts.
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
+    /// Grace period (in seconds, 0–30) before committing undoable actions (delete, move, spam,
+    /// empty trash, send mail) to the remote server. 0 disables the undo banner.
+    #[serde(default = "default_undo_delay_secs")]
+    pub undo_delay_secs: u64,
+}
+
+pub const DEFAULT_UNDO_DELAY_SECS: u64 = 5;
+pub const MAX_UNDO_DELAY_SECS: u64 = 30;
+
+impl AppearanceConfig {
+    pub fn clamp_undo_delay_secs(secs: u64) -> u64 {
+        secs.min(MAX_UNDO_DELAY_SECS)
+    }
 }
 
 impl Default for AppearanceConfig {
@@ -392,6 +405,7 @@ impl Default for AppearanceConfig {
             run_in_background: false,
             background_sync_interval_mins: default_bg_sync_mins(),
             notifications_enabled: true,
+            undo_delay_secs: DEFAULT_UNDO_DELAY_SECS,
         }
     }
 }
@@ -682,6 +696,9 @@ fn default_table_size_width() -> i32 {
 fn default_bg_sync_mins() -> u64 {
     5
 }
+fn default_undo_delay_secs() -> u64 {
+    DEFAULT_UNDO_DELAY_SECS
+}
 fn default_sc_new_message() -> String {
     "Ctrl+N".to_string()
 }
@@ -763,6 +780,9 @@ mod tests {
         assert_eq!(reloaded.window_state.sidebar_width, 290);
         assert_eq!(reloaded.window_state.message_list_width, 440);
         assert_eq!(reloaded.window_state.collapsed_folders, vec!["Work"]);
+        assert_eq!(reloaded.appearance.undo_delay_secs, DEFAULT_UNDO_DELAY_SECS);
+        assert_eq!(AppearanceConfig::clamp_undo_delay_secs(99), MAX_UNDO_DELAY_SECS);
+        assert_eq!(AppearanceConfig::clamp_undo_delay_secs(0), 0);
     }
 
     #[test]

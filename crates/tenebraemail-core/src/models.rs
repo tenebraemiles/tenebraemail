@@ -535,6 +535,8 @@ pub struct DraftMessage {
     pub request_read_receipt: bool,
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
+    #[serde(default)]
+    pub remote_draft_uid: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -557,6 +559,7 @@ impl Default for DraftMessage {
             request_read_receipt: false,
             in_reply_to: None,
             references: Vec::new(),
+            remote_draft_uid: None,
             updated_at: Utc::now(),
         }
     }

@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tenebraemail_core::composer::ComposeMode;
@@ -11,8 +12,8 @@ use tenebraemail_core::config::{
     AccountConfig, AppearanceConfig, ComposerConfig, SecurityConfig, WindowStateConfig,
 };
 use tenebraemail_core::models::{
-    AuthMethod, DraftMessage, FolderRole, IncomingProtocol, LayoutMode, MessageFlags,
-    MessagePriority, ReaderBackground, ThemeDefinition, TlsMode,
+    AuthMethod, DraftMessage, Folder, FolderRole, IncomingProtocol, LayoutMode, MessageEnvelope,
+    MessageFlags, MessagePriority, ReaderBackground, ThemeDefinition, TlsMode,
 };
 use tenebraemail_core::protocols::oauth2::{self, WebAuthRequest};
 use tenebraemail_core::sanitize::html_to_plain_text;
@@ -107,9 +108,15 @@ pub mod qobject {
         #[qproperty(i64, cache_body_count)]
         #[qproperty(i64, cache_attachment_count)]
         #[qproperty(bool, is_syncing)]
+        #[qproperty(bool, is_loading_more)]
+        #[qproperty(bool, has_more_messages)]
         #[qproperty(bool, vault_locked)]
         #[qproperty(i64, pending_action_count)]
         #[qproperty(QString, pending_action_summary)]
+        #[qproperty(bool, undo_banner_visible)]
+        #[qproperty(QString, undo_banner_text)]
+        #[qproperty(i64, undo_banner_duration_ms)]
+        #[qproperty(i64, undo_banner_token)]
         type MailController = super::MailControllerRust;
 
         #[qsignal]
@@ -157,6 +164,9 @@ pub mod qobject {
         fn select_message(self: Pin<&mut MailController>, message_id: QString, allow_remote_images: bool);
 
         #[qinvokable]
+        fn load_more_messages(self: Pin<&mut MailController>);
+
+        #[qinvokable]
         fn search_messages(self: Pin<&mut MailController>, query: QString);
 
         #[qinvokable]
@@ -201,6 +211,16 @@ pub mod qobject {
         fn delete_messages_json(self: Pin<&mut MailController>, message_ids_json: QString);
 
         #[qinvokable]
+        fn move_messages_json(
+            self: Pin<&mut MailController>,
+            message_ids_json: QString,
+            target_folder_id: QString,
+        );
+
+        #[qinvokable]
+        fn mark_messages_spam_json(self: Pin<&mut MailController>, message_ids_json: QString);
+
+        #[qinvokable]
         fn set_messages_read_json(
             self: Pin<&mut MailController>,
             message_ids_json: QString,
@@ -219,6 +239,12 @@ pub mod qobject {
 
         #[qinvokable]
         fn clear_action_queue(self: Pin<&mut MailController>);
+
+        #[qinvokable]
+        fn undo_last_action(self: Pin<&mut MailController>);
+
+        #[qinvokable]
+        fn flush_staged_undo_actions_now(self: Pin<&mut MailController>);
 
         #[qinvokable]
         fn save_attachment_to_dir(
@@ -344,6 +370,13 @@ enum PendingActionKind {
         items: Vec<(String, String, bool)>,
         label: String,
     },
+    MoveMessages {
+        /// `(message_id, source_folder_id, was_unread)`
+        items: Vec<(String, String, bool)>,
+        target_folder_id: String,
+        target_folder_name: String,
+        label: String,
+    },
     SetMessageFlags {
         message_id: String,
         folder_id: String,
@@ -369,22 +402,110 @@ enum PendingActionKind {
         trash_folder_id: String,
         label: String,
     },
+    SaveDraftRemote {
+        draft_id: String,
+        label: String,
+        notify_on_success: bool,
+    },
+    DeleteDraftRemote {
+        draft_id: String,
+        label: String,
+    },
+    SendDraft {
+        draft: DraftMessage,
+        label: String,
+    },
 }
 
 impl PendingActionKind {
     fn label(&self) -> &str {
         match self {
             Self::DeleteMessages { label, .. }
+            | Self::MoveMessages { label, .. }
             | Self::SetMessageFlags { label, .. }
             | Self::SetMessagesRead { label, .. }
             | Self::SetMessagesStarred { label, .. }
-            | Self::EmptyTrash { label, .. } => label,
+            | Self::EmptyTrash { label, .. }
+            | Self::SaveDraftRemote { label, .. }
+            | Self::DeleteDraftRemote { label, .. }
+            | Self::SendDraft { label, .. } => label,
+        }
+    }
+
+    fn is_undoable(&self) -> bool {
+        match self {
+            Self::DeleteMessages { .. }
+            | Self::MoveMessages { .. }
+            | Self::EmptyTrash { .. }
+            | Self::SendDraft { .. }
+            | Self::SetMessagesRead { .. }
+            | Self::SetMessagesStarred { .. } => true,
+            Self::SetMessageFlags {
+                notify_on_success, ..
+            } => *notify_on_success,
+            Self::SaveDraftRemote { .. } | Self::DeleteDraftRemote { .. } => false,
+        }
+    }
+
+    fn undo_banner_label(&self) -> String {
+        match self {
+            Self::DeleteMessages { items, .. } => {
+                if items.len() == 1 {
+                    "Message deleted".to_string()
+                } else {
+                    format!("{} messages deleted", items.len())
+                }
+            }
+            Self::MoveMessages {
+                items,
+                target_folder_name,
+                ..
+            } => {
+                if items.len() == 1 {
+                    format!("Moved message to {target_folder_name}")
+                } else {
+                    format!("Moved {} messages to {target_folder_name}", items.len())
+                }
+            }
+            Self::EmptyTrash { .. } => "Emptying Trash…".to_string(),
+            Self::SendDraft { draft, .. } => {
+                let subj = draft.subject.trim();
+                if !subj.is_empty() {
+                    format!("Sending \"{}\"", truncate_label(subj, 38))
+                } else if let Some(first_to) = draft.to.first().filter(|s| !s.trim().is_empty()) {
+                    format!("Sending message to {}", truncate_label(first_to.trim(), 32))
+                } else {
+                    "Sending message…".to_string()
+                }
+            }
+            Self::SetMessagesRead { items, seen, .. } => {
+                if *seen {
+                    format!("Marked {} message(s) as read", items.len())
+                } else {
+                    format!("Marked {} message(s) as unread", items.len())
+                }
+            }
+            Self::SetMessagesStarred { items, flagged, .. } => {
+                if *flagged {
+                    format!("Starred {} message(s)", items.len())
+                } else {
+                    format!("Unstarred {} message(s)", items.len())
+                }
+            }
+            _ => self.label().to_string(),
         }
     }
 
     fn references_delete(&self, message_id: &str) -> bool {
         match self {
             Self::DeleteMessages { items, .. } => items.iter().any(|(m, _, _)| m == message_id),
+            _ => false,
+        }
+    }
+
+    fn references_move(&self, message_id: &str) -> bool {
+        match self {
+            Self::MoveMessages { items, .. } => items.iter().any(|(m, _, _)| m == message_id),
             _ => false,
         }
     }
@@ -398,26 +519,64 @@ impl PendingActionKind {
             _ => false,
         }
     }
+
+    fn references_empty_trash(&self, folder_id: &str) -> bool {
+        matches!(
+            self,
+            Self::EmptyTrash {
+                trash_folder_id, ..
+            } if trash_folder_id == folder_id
+        )
+    }
+}
+
+struct StagedUndoAction {
+    token: i64,
+    action: PendingActionKind,
+    duration_ms: i64,
+    timer_abort: Option<tokio::task::AbortHandle>,
+}
+
+#[derive(Clone, Default)]
+struct PendingOverlaySnapshot {
+    pending_deletes: HashMap<String, (String, bool)>,
+    pending_moves: HashMap<String, (String, String, bool)>,
+    pending_empty_folder_ids: HashSet<String>,
+    pending_flag_overrides: HashMap<String, (String, bool, MessageFlags)>,
 }
 
 #[derive(Default)]
 struct ActionQueueState {
     epoch: u64,
+    next_undo_token: i64,
+    /// Actions waiting in their undo grace period before committing to the server.
+    staged: VecDeque<StagedUndoAction>,
     pending: VecDeque<PendingActionKind>,
     active: Option<PendingActionKind>,
     active_abort: Option<tokio::task::AbortHandle>,
     worker_running: bool,
-    /// `message_id -> (folder_id, was_unread)` for all queued/in-flight deletions.
+    /// `message_id -> (folder_id, was_unread)` for all staged/queued/in-flight deletions.
     pending_deletes: HashMap<String, (String, bool)>,
+    /// `message_id -> (src_folder_id, target_folder_id, was_unread)` for staged/queued/in-flight moves.
+    pending_moves: HashMap<String, (String, String, bool)>,
     pending_empty_folder_ids: HashSet<String>,
-    /// `message_id -> (folder_id, orig_seen, target_flags)` for all queued/in-flight flag updates.
+    /// `message_id -> (folder_id, orig_seen, target_flags)` for staged/queued/in-flight flag updates.
     pending_flag_overrides: HashMap<String, (String, bool, MessageFlags)>,
 }
 
 impl ActionQueueState {
+    fn snapshot(&self) -> PendingOverlaySnapshot {
+        PendingOverlaySnapshot {
+            pending_deletes: self.pending_deletes.clone(),
+            pending_moves: self.pending_moves.clone(),
+            pending_empty_folder_ids: self.pending_empty_folder_ids.clone(),
+            pending_flag_overrides: self.pending_flag_overrides.clone(),
+        }
+    }
+
     fn total_count(&self) -> i64 {
         let active_n = if self.active.is_some() { 1 } else { 0 };
-        (active_n + self.pending.len()) as i64
+        (active_n + self.pending.len() + self.staged.len()) as i64
     }
 
     fn summary(&self) -> String {
@@ -425,9 +584,75 @@ impl ActionQueueState {
             act.label().to_string()
         } else if let Some(front) = self.pending.front() {
             front.label().to_string()
+        } else if let Some(front_staged) = self.staged.front() {
+            front_staged.action.label().to_string()
         } else {
             String::new()
         }
+    }
+
+    fn latest_undo_banner(&self) -> (bool, String, i64, i64) {
+        if let Some(last) = self.staged.back() {
+            (
+                true,
+                last.action.undo_banner_label(),
+                last.duration_ms,
+                last.token,
+            )
+        } else {
+            (false, String::new(), 0, 0)
+        }
+    }
+
+    fn any_remaining_references_delete(&self, message_id: &str) -> bool {
+        self.active
+            .as_ref()
+            .map(|a| a.references_delete(message_id))
+            .unwrap_or(false)
+            || self.pending.iter().any(|a| a.references_delete(message_id))
+            || self
+                .staged
+                .iter()
+                .any(|s| s.action.references_delete(message_id))
+    }
+
+    fn any_remaining_references_move(&self, message_id: &str) -> bool {
+        self.active
+            .as_ref()
+            .map(|a| a.references_move(message_id))
+            .unwrap_or(false)
+            || self.pending.iter().any(|a| a.references_move(message_id))
+            || self
+                .staged
+                .iter()
+                .any(|s| s.action.references_move(message_id))
+    }
+
+    fn any_remaining_references_flag(&self, message_id: &str) -> bool {
+        self.active
+            .as_ref()
+            .map(|a| a.references_flag(message_id))
+            .unwrap_or(false)
+            || self.pending.iter().any(|a| a.references_flag(message_id))
+            || self
+                .staged
+                .iter()
+                .any(|s| s.action.references_flag(message_id))
+    }
+
+    fn any_remaining_references_empty_trash(&self, folder_id: &str) -> bool {
+        self.active
+            .as_ref()
+            .map(|a| a.references_empty_trash(folder_id))
+            .unwrap_or(false)
+            || self
+                .pending
+                .iter()
+                .any(|a| a.references_empty_trash(folder_id))
+            || self
+                .staged
+                .iter()
+                .any(|s| s.action.references_empty_trash(folder_id))
     }
 }
 
@@ -464,15 +689,24 @@ pub struct MailControllerRust {
     cache_body_count: i64,
     cache_attachment_count: i64,
     is_syncing: bool,
+    is_loading_more: bool,
+    has_more_messages: bool,
     vault_locked: bool,
     pending_action_count: i64,
     pending_action_summary: QString,
+    undo_banner_visible: bool,
+    undo_banner_text: QString,
+    undo_banner_duration_ms: i64,
+    undo_banner_token: i64,
 
     service: Arc<MailService>,
     runtime: Arc<tokio::runtime::Runtime>,
     web_auth_abort: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     action_queue: Arc<Mutex<ActionQueueState>>,
     remote_images_allowed_for_message: Option<String>,
+    view_reload_gen: Arc<AtomicU64>,
+    loaded_message_limit: u32,
+    loaded_message_count: usize,
 }
 
 impl Default for MailControllerRust {
@@ -480,7 +714,7 @@ impl Default for MailControllerRust {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
-                .worker_threads(2)
+                .worker_threads(4)
                 .build()
                 .expect("Failed to start Tokio runtime"),
         );
@@ -548,14 +782,201 @@ impl Default for MailControllerRust {
             cache_body_count: 0,
             cache_attachment_count: 0,
             is_syncing: false,
+            is_loading_more: false,
+            has_more_messages: false,
             vault_locked,
             pending_action_count: 0,
             pending_action_summary: QString::from(""),
+            undo_banner_visible: false,
+            undo_banner_text: QString::from(""),
+            undo_banner_duration_ms: 5000,
+            undo_banner_token: 0,
             service,
             runtime,
             web_auth_abort: Arc::new(Mutex::new(None)),
             action_queue: Arc::new(Mutex::new(ActionQueueState::default())),
             remote_images_allowed_for_message: None,
+            view_reload_gen: Arc::new(AtomicU64::new(0)),
+            loaded_message_limit: 100,
+            loaded_message_count: 0,
+        }
+    }
+}
+
+const INITIAL_MESSAGE_PAGE_SIZE: u32 = 100;
+const LOAD_MORE_PAGE_SIZE: u32 = 50;
+
+fn compute_has_more(
+    svc: &MailService,
+    account_id: &str,
+    folder_id: &str,
+    loaded_count: usize,
+) -> bool {
+    if account_id.is_empty() || folder_id.is_empty() || loaded_count == 0 {
+        return false;
+    }
+    let cached_total = svc
+        .count_folder_messages(account_id, folder_id)
+        .unwrap_or(0) as usize;
+    if cached_total > loaded_count {
+        return true;
+    }
+    if account_id == LOCAL_WELCOME_ACCOUNT_ID {
+        return false;
+    }
+    let cfg = svc.config_snapshot();
+    let Some(acct) = cfg.find_account(account_id) else {
+        return false;
+    };
+    if acct.incoming_protocol == IncomingProtocol::Pop3 {
+        return false;
+    }
+    if let Ok(folders) = svc.list_folders(account_id) {
+        if let Some(f) = folders.iter().find(|f| f.id == folder_id) {
+            if f.total_count > 0 {
+                return (f.total_count as usize) > loaded_count;
+            }
+        }
+    }
+    true
+}
+
+fn apply_pending_folder_deltas(folders: &mut [Folder], snap: &PendingOverlaySnapshot) {
+    if snap.pending_empty_folder_ids.is_empty()
+        && snap.pending_deletes.is_empty()
+        && snap.pending_moves.is_empty()
+        && snap.pending_flag_overrides.is_empty()
+    {
+        return;
+    }
+    let is_gmail = folders.iter().any(|f| {
+        let p = f.remote_path.to_ascii_lowercase();
+        p.starts_with("[gmail]/") || p.starts_with("[google mail]/")
+    });
+    let trash_id = folders
+        .iter()
+        .find(|f| f.role == FolderRole::Trash)
+        .map(|f| f.id.clone());
+    let all_mail_id = if is_gmail {
+        folders
+            .iter()
+            .find(|f| {
+                f.selectable
+                    && (f.role == FolderRole::Archive
+                        || f.remote_path.to_ascii_lowercase().contains("all mail")
+                        || f.remote_path.to_ascii_lowercase().contains("todos"))
+            })
+            .map(|f| f.id.clone())
+    } else {
+        None
+    };
+
+    let mut total_deltas: HashMap<String, i64> = HashMap::new();
+    let mut unread_deltas: HashMap<String, i64> = HashMap::new();
+
+    for (fld_id, was_unread) in snap.pending_deletes.values() {
+        *total_deltas.entry(fld_id.clone()).or_insert(0) -= 1;
+        if *was_unread {
+            *unread_deltas.entry(fld_id.clone()).or_insert(0) -= 1;
+        }
+        // On Gmail, moving messages to Trash also removes them from [Gmail]/All Mail.
+        if let Some(ref am_id) = all_mail_id {
+            if am_id != fld_id && trash_id.as_deref() != Some(fld_id.as_str()) {
+                *total_deltas.entry(am_id.clone()).or_insert(0) -= 1;
+                if *was_unread {
+                    *unread_deltas.entry(am_id.clone()).or_insert(0) -= 1;
+                }
+            }
+        }
+    }
+
+    for (src_id, dst_id, was_unread) in snap.pending_moves.values() {
+        *total_deltas.entry(src_id.clone()).or_insert(0) -= 1;
+        *total_deltas.entry(dst_id.clone()).or_insert(0) += 1;
+        if *was_unread {
+            *unread_deltas.entry(src_id.clone()).or_insert(0) -= 1;
+            *unread_deltas.entry(dst_id.clone()).or_insert(0) += 1;
+        }
+    }
+
+    for (mid, (fld_id, orig_seen, target_flags)) in &snap.pending_flag_overrides {
+        if snap.pending_deletes.contains_key(mid) || snap.pending_moves.contains_key(mid) {
+            continue;
+        }
+        let delta = match (*orig_seen, target_flags.seen) {
+            (false, true) => -1,
+            (true, false) => 1,
+            _ => 0,
+        };
+        if delta != 0 {
+            *unread_deltas.entry(fld_id.clone()).or_insert(0) += delta;
+            if let Some(ref am_id) = all_mail_id {
+                if am_id != fld_id && trash_id.as_deref() != Some(fld_id.as_str()) {
+                    *unread_deltas.entry(am_id.clone()).or_insert(0) += delta;
+                }
+            }
+        }
+    }
+
+    for f in folders.iter_mut() {
+        if snap.pending_empty_folder_ids.contains(&f.id) {
+            f.unread_count = 0;
+            f.total_count = 0;
+            continue;
+        }
+        let t_delta = total_deltas.get(&f.id).copied().unwrap_or(0);
+        let u_delta = unread_deltas.get(&f.id).copied().unwrap_or(0);
+        if t_delta != 0 || u_delta != 0 {
+            let next_total = (f.total_count as i64 + t_delta).max(0) as u32;
+            let next_unread = (f.unread_count as i64 + u_delta)
+                .max(0)
+                .min(next_total as i64) as u32;
+            f.total_count = next_total;
+            f.unread_count = next_unread;
+        }
+    }
+}
+
+fn pick_next_folder(folders: &[Folder], cur_folder: &str, saved_folder: Option<&str>) -> String {
+    if folders.iter().any(|f| f.id == cur_folder && f.selectable) {
+        return cur_folder.to_string();
+    }
+    if let Some(last_f) = saved_folder {
+        if folders.iter().any(|f| f.id == last_f && f.selectable) {
+            return last_f.to_string();
+        }
+    }
+    folders
+        .iter()
+        .find(|f| f.role == FolderRole::Inbox && f.selectable)
+        .or_else(|| folders.iter().find(|f| f.selectable))
+        .map(|f| f.id.clone())
+        .unwrap_or_default()
+}
+
+fn apply_pending_message_overlays(
+    msgs: &mut Vec<MessageEnvelope>,
+    snap: &PendingOverlaySnapshot,
+) {
+    if !snap.pending_deletes.is_empty()
+        || !snap.pending_moves.is_empty()
+        || !snap.pending_empty_folder_ids.is_empty()
+    {
+        msgs.retain(|m| {
+            !snap.pending_deletes.contains_key(&m.id)
+                && !snap.pending_empty_folder_ids.contains(&m.folder_id)
+                && !snap
+                    .pending_moves
+                    .get(&m.id)
+                    .map(|(src, _, _)| src == &m.folder_id)
+                    .unwrap_or(false)
+        });
+    }
+    if !snap.pending_flag_overrides.is_empty() {
+        for m in msgs.iter_mut() {
+            if let Some((_, _, ov)) = snap.pending_flag_overrides.get(&m.id) {
+                m.flags = *ov;
+            }
         }
     }
 }
@@ -809,130 +1230,27 @@ impl qobject::MailController {
     }
 
     fn reload_folders(mut self: Pin<&mut Self>, account_id: &str) {
+        self.rust().view_reload_gen.fetch_add(1, Ordering::SeqCst);
         let svc = self.rust().service.clone();
         match svc.list_folders(account_id) {
             Ok(mut folders) => {
-                // Apply optimistic pending delete/empty/flag deltas so folder unread & total
+                // Apply optimistic pending delete/move/empty/flag deltas so folder unread & total
                 // counts stay immediately accurate while queued remote actions commit.
-                let (empty_flds, del_map, flag_map) = {
-                    let q = self
-                        .rust()
-                        .action_queue
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    (
-                        q.pending_empty_folder_ids.clone(),
-                        q.pending_deletes.clone(),
-                        q.pending_flag_overrides.clone(),
-                    )
-                };
-
-                if !empty_flds.is_empty() || !del_map.is_empty() || !flag_map.is_empty() {
-                    let is_gmail = folders.iter().any(|f| {
-                        let p = f.remote_path.to_ascii_lowercase();
-                        p.starts_with("[gmail]/") || p.starts_with("[google mail]/")
-                    });
-                    let trash_id = folders
-                        .iter()
-                        .find(|f| f.role == FolderRole::Trash)
-                        .map(|f| f.id.clone());
-                    let all_mail_id = if is_gmail {
-                        folders
-                            .iter()
-                            .find(|f| {
-                                f.selectable
-                                    && (f.role == FolderRole::Archive
-                                        || f.remote_path.to_ascii_lowercase().contains("all mail")
-                                        || f.remote_path.to_ascii_lowercase().contains("todos"))
-                            })
-                            .map(|f| f.id.clone())
-                    } else {
-                        None
-                    };
-
-                    let mut total_deltas: HashMap<String, i64> = HashMap::new();
-                    let mut unread_deltas: HashMap<String, i64> = HashMap::new();
-
-                    for (fld_id, was_unread) in del_map.values() {
-                        *total_deltas.entry(fld_id.clone()).or_insert(0) -= 1;
-                        if *was_unread {
-                            *unread_deltas.entry(fld_id.clone()).or_insert(0) -= 1;
-                        }
-                        // On Gmail, moving messages to Trash also removes them from [Gmail]/All Mail.
-                        if let Some(ref am_id) = all_mail_id {
-                            if am_id != fld_id && trash_id.as_deref() != Some(fld_id.as_str()) {
-                                *total_deltas.entry(am_id.clone()).or_insert(0) -= 1;
-                                if *was_unread {
-                                    *unread_deltas.entry(am_id.clone()).or_insert(0) -= 1;
-                                }
-                            }
-                        }
-                    }
-
-                    for (mid, (fld_id, orig_seen, target_flags)) in &flag_map {
-                        if del_map.contains_key(mid) {
-                            continue;
-                        }
-                        let delta = match (*orig_seen, target_flags.seen) {
-                            (false, true) => -1,
-                            (true, false) => 1,
-                            _ => 0,
-                        };
-                        if delta != 0 {
-                            *unread_deltas.entry(fld_id.clone()).or_insert(0) += delta;
-                            if let Some(ref am_id) = all_mail_id {
-                                if am_id != fld_id && trash_id.as_deref() != Some(fld_id.as_str()) {
-                                    *unread_deltas.entry(am_id.clone()).or_insert(0) += delta;
-                                }
-                            }
-                        }
-                    }
-
-                    for f in &mut folders {
-                        if empty_flds.contains(&f.id) {
-                            f.unread_count = 0;
-                            f.total_count = 0;
-                            continue;
-                        }
-                        let t_delta = total_deltas.get(&f.id).copied().unwrap_or(0);
-                        let u_delta = unread_deltas.get(&f.id).copied().unwrap_or(0);
-                        if t_delta != 0 || u_delta != 0 {
-                            let next_total = (f.total_count as i64 + t_delta).max(0) as u32;
-                            let next_unread = (f.unread_count as i64 + u_delta)
-                                .max(0)
-                                .min(next_total as i64) as u32;
-                            f.total_count = next_total;
-                            f.unread_count = next_unread;
-                        }
-                    }
-                }
+                let snap = self
+                    .rust()
+                    .action_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot();
+                apply_pending_folder_deltas(&mut folders, &snap);
 
                 if let Ok(j) = serde_json::to_string(&folders) {
                     self.as_mut().set_folders_json(QString::from(j.as_str()));
                 }
                 let cur_folder = self.selected_folder_id().to_string();
                 let saved_folder = svc.config_snapshot().window_state.last_folder_id;
-                let next_folder = if folders.iter().any(|f| f.id == cur_folder && f.selectable) {
-                    cur_folder
-                } else if let Some(ref last_f) = saved_folder {
-                    if folders.iter().any(|f| &f.id == last_f && f.selectable) {
-                        last_f.clone()
-                    } else {
-                        folders
-                            .iter()
-                            .find(|f| f.role == FolderRole::Inbox && f.selectable)
-                            .or_else(|| folders.iter().find(|f| f.selectable))
-                            .map(|f| f.id.clone())
-                            .unwrap_or_default()
-                    }
-                } else {
-                    folders
-                        .iter()
-                        .find(|f| f.role == FolderRole::Inbox && f.selectable)
-                        .or_else(|| folders.iter().find(|f| f.selectable))
-                        .map(|f| f.id.clone())
-                        .unwrap_or_default()
-                };
+                let next_folder =
+                    pick_next_folder(&folders, &cur_folder, saved_folder.as_deref());
                 self.as_mut()
                     .set_selected_folder_id(QString::from(next_folder.as_str()));
                 self.as_mut().reload_messages(account_id, &next_folder);
@@ -947,42 +1265,36 @@ impl qobject::MailController {
     fn reload_messages(mut self: Pin<&mut Self>, account_id: &str, folder_id: &str) {
         let svc = self.rust().service.clone();
         let query = self.search_query().to_string();
-        let res = if !query.trim().is_empty() {
+        let is_search = !query.trim().is_empty();
+        let limit = self.rust().loaded_message_limit.max(INITIAL_MESSAGE_PAGE_SIZE);
+        let res = if is_search {
             svc.search_messages(Some(account_id), &query, 200)
         } else if folder_id.is_empty() {
             Ok(Vec::new())
         } else {
-            svc.list_messages(account_id, folder_id, 250, 0)
+            svc.list_messages(account_id, folder_id, limit, 0)
         };
 
         match res {
             Ok(mut msgs) => {
-                // Apply optimistic pending delete/empty/flag state so UI responds immediately while
-                // queued actions commit to the remote server.
-                let (del_map, empty_flds, flag_overrides) = {
-                    let q = self
-                        .rust()
-                        .action_queue
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    (
-                        q.pending_deletes.clone(),
-                        q.pending_empty_folder_ids.clone(),
-                        q.pending_flag_overrides.clone(),
-                    )
+                let raw_count = msgs.len();
+                // Apply optimistic pending delete/move/empty/flag state so UI responds immediately
+                // while queued actions commit to the remote server.
+                let snap = self
+                    .rust()
+                    .action_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot();
+                apply_pending_message_overlays(&mut msgs, &snap);
+
+                self.as_mut().rust_mut().loaded_message_count = raw_count;
+                let has_more = if is_search {
+                    false
+                } else {
+                    compute_has_more(&svc, account_id, folder_id, raw_count)
                 };
-                if !del_map.is_empty() || !empty_flds.is_empty() {
-                    msgs.retain(|m| {
-                        !del_map.contains_key(&m.id) && !empty_flds.contains(&m.folder_id)
-                    });
-                }
-                if !flag_overrides.is_empty() {
-                    for m in &mut msgs {
-                        if let Some((_, _, ov)) = flag_overrides.get(&m.id) {
-                            m.flags = *ov;
-                        }
-                    }
-                }
+                self.as_mut().set_has_more_messages(has_more);
 
                 if let Ok(j) = serde_json::to_string(&msgs) {
                     self.as_mut().set_messages_json(QString::from(j.as_str()));
@@ -1134,65 +1446,322 @@ impl qobject::MailController {
 
     pub fn select_account(mut self: Pin<&mut Self>, account_id: QString) {
         let acct = account_id.to_string();
+        let req_gen = self.rust().view_reload_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.as_mut().rust_mut().remote_images_allowed_for_message = None;
+        self.as_mut().rust_mut().loaded_message_limit = INITIAL_MESSAGE_PAGE_SIZE;
+        self.as_mut().rust_mut().loaded_message_count = 0;
+        self.as_mut().set_is_loading_more(false);
+        self.as_mut().set_has_more_messages(false);
         self.as_mut().set_selected_account_id(account_id);
         self.as_mut().set_search_query(QString::from(""));
         self.as_mut().set_selected_folder_id(QString::from(""));
         self.as_mut().set_selected_message_id(QString::from(""));
-        self.as_mut().reload_folders(&acct);
+        self.as_mut().set_current_message_json(QString::from(""));
+
+        // Perform cache reads, decryption, and HTML sanitization off the Qt UI thread so
+        // switching accounts never freezes the GUI even while another account is syncing.
+        let svc = self.rust().service.clone();
+        let rt = self.rust().runtime.clone();
+        let queue = self.rust().action_queue.clone();
+        let reload_gen = self.rust().view_reload_gen.clone();
+        let qt_thread = self.qt_thread();
+
+        rt.spawn(async move {
+            let loaded = tokio::task::spawn_blocking(move || {
+                let mut folders = svc.list_folders(&acct)?;
+                let snap = queue.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
+                apply_pending_folder_deltas(&mut folders, &snap);
+                let saved_folder = svc.config_snapshot().window_state.last_folder_id;
+                let next_folder = pick_next_folder(&folders, "", saved_folder.as_deref());
+                let mut msgs = if next_folder.is_empty() {
+                    Vec::new()
+                } else {
+                    svc.list_messages(&acct, &next_folder, INITIAL_MESSAGE_PAGE_SIZE, 0)?
+                };
+                let raw_count = msgs.len();
+                let has_more = compute_has_more(&svc, &acct, &next_folder, raw_count);
+                apply_pending_message_overlays(&mut msgs, &snap);
+
+                let folders_json = serde_json::to_string(&folders).unwrap_or_else(|_| "[]".into());
+                let msgs_json = serde_json::to_string(&msgs).unwrap_or_else(|_| "[]".into());
+
+                let first_detail = if let Some(first) = msgs.first() {
+                    if let Ok(Some(mut detail)) = svc.get_message_detail(&first.id, false) {
+                        let db_seen = detail.envelope.flags.seen;
+                        if let Some((_, _, ov)) = snap.pending_flag_overrides.get(&first.id) {
+                            detail.envelope.flags = *ov;
+                        }
+                        let was_unread = !detail.envelope.flags.seen;
+                        if was_unread {
+                            detail.envelope.flags.seen = true;
+                        }
+                        let detail_json =
+                            serde_json::to_string(&detail).unwrap_or_else(|_| String::new());
+                        Some((
+                            first.id.clone(),
+                            detail_json,
+                            was_unread,
+                            db_seen,
+                            detail.envelope.folder_id.clone(),
+                            detail.envelope.subject.clone(),
+                            detail.envelope.flags,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                Ok::<_, tenebraemail_core::MailError>((
+                    folders_json,
+                    next_folder,
+                    msgs_json,
+                    raw_count,
+                    has_more,
+                    first_detail,
+                ))
+            })
+            .await;
+
+            let _ = qt_thread.queue(move |mut qobj| {
+                if reload_gen.load(Ordering::SeqCst) != req_gen {
+                    return;
+                }
+                match loaded {
+                    Ok(Ok((folders_json, next_folder, msgs_json, raw_count, has_more, first_detail))) => {
+                        qobj.as_mut().rust_mut().loaded_message_count = raw_count;
+                        qobj.as_mut().set_has_more_messages(has_more);
+                        qobj.as_mut()
+                            .set_folders_json(QString::from(folders_json.as_str()));
+                        qobj.as_mut()
+                            .set_selected_folder_id(QString::from(next_folder.as_str()));
+                        qobj.as_mut()
+                            .set_messages_json(QString::from(msgs_json.as_str()));
+                        if let Some((
+                            fid,
+                            detail_json,
+                            was_unread,
+                            db_seen,
+                            folder_id,
+                            subj,
+                            flags,
+                        )) = first_detail
+                        {
+                            qobj.as_mut()
+                                .set_selected_message_id(QString::from(fid.as_str()));
+                            qobj.as_mut()
+                                .set_current_message_json(QString::from(detail_json.as_str()));
+                            if was_unread {
+                                let label = format!(
+                                    "Marking \"{}\" as read",
+                                    truncate_label(&subj, 36)
+                                );
+                                qobj.as_mut().enqueue_action(
+                                    PendingActionKind::SetMessageFlags {
+                                        message_id: fid,
+                                        folder_id,
+                                        orig_seen: db_seen,
+                                        flags,
+                                        label,
+                                        notify_on_success: false,
+                                    },
+                                );
+                            }
+                        } else {
+                            qobj.as_mut().set_selected_message_id(QString::from(""));
+                            qobj.as_mut().set_current_message_json(QString::from(""));
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        qobj.as_mut()
+                            .set_error_message(QString::from(e.to_string().as_str()));
+                    }
+                    Err(e) => {
+                        qobj.as_mut().set_error_message(QString::from(
+                            format!("Account load failed: {e}").as_str(),
+                        ));
+                    }
+                }
+            });
+        });
     }
 
     pub fn select_folder(mut self: Pin<&mut Self>, folder_id: QString) {
         let acct = self.selected_account_id().to_string();
         let fld = folder_id.to_string();
+        let req_gen = self.rust().view_reload_gen.fetch_add(1, Ordering::SeqCst) + 1;
         if fld != self.selected_folder_id().to_string() {
             self.as_mut().rust_mut().remote_images_allowed_for_message = None;
         }
+        self.as_mut().rust_mut().loaded_message_limit = INITIAL_MESSAGE_PAGE_SIZE;
+        self.as_mut().rust_mut().loaded_message_count = 0;
+        self.as_mut().set_is_loading_more(false);
+        self.as_mut().set_has_more_messages(false);
         self.as_mut().set_selected_folder_id(folder_id);
         self.as_mut().set_search_query(QString::from(""));
-        self.as_mut().reload_messages(&acct, &fld);
 
-        // If this remote folder has no cached messages yet, fetch it on demand.
-        if !*self.is_syncing()
-            && !acct.is_empty()
-            && acct != LOCAL_WELCOME_ACCOUNT_ID
-            && self.messages_json().to_string() == "[]"
-        {
-            let svc = self.rust().service.clone();
-            let rt = self.rust().runtime.clone();
-            let qt_thread = self.qt_thread();
-            self.as_mut().set_is_syncing(true);
-            self.as_mut()
-                .set_status_message(QString::from("Syncing folder…"));
+        let svc = self.rust().service.clone();
+        let rt = self.rust().runtime.clone();
+        let queue = self.rust().action_queue.clone();
+        let reload_gen = self.rust().view_reload_gen.clone();
+        let qt_thread = self.qt_thread();
+        let acct_bg = acct.clone();
+        let fld_bg = fld.clone();
 
-            rt.spawn(async move {
-                let res = svc.sync_folder(&acct, &fld, 50).await;
-                let _ = qt_thread.queue(move |mut qobj| {
-                    qobj.as_mut().set_is_syncing(false);
-                    match res {
-                        Ok(n) => {
-                            qobj.as_mut().set_status_message(QString::from(
-                                if n > 0 {
-                                    format!("Loaded {n} message(s)")
-                                } else {
-                                    "Folder is empty".to_string()
-                                }
-                                .as_str(),
-                            ));
-                            qobj.as_mut().refresh_cache_stats();
-                            let cur_a = qobj.selected_account_id().to_string();
-                            qobj.as_mut().reload_folders(&cur_a);
+        rt.spawn(async move {
+            let loaded = tokio::task::spawn_blocking(move || {
+                let mut msgs = if fld_bg.is_empty() {
+                    Vec::new()
+                } else {
+                    svc.list_messages(&acct_bg, &fld_bg, INITIAL_MESSAGE_PAGE_SIZE, 0)?
+                };
+                let raw_count = msgs.len();
+                let has_more = compute_has_more(&svc, &acct_bg, &fld_bg, raw_count);
+                let snap = queue.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
+                apply_pending_message_overlays(&mut msgs, &snap);
+                let is_empty = msgs.is_empty();
+                let msgs_json = serde_json::to_string(&msgs).unwrap_or_else(|_| "[]".into());
+                let first_detail = if let Some(first) = msgs.first() {
+                    if let Ok(Some(mut detail)) = svc.get_message_detail(&first.id, false) {
+                        let db_seen = detail.envelope.flags.seen;
+                        if let Some((_, _, ov)) = snap.pending_flag_overrides.get(&first.id) {
+                            detail.envelope.flags = *ov;
                         }
-                        Err(e) => {
+                        let was_unread = !detail.envelope.flags.seen;
+                        if was_unread {
+                            detail.envelope.flags.seen = true;
+                        }
+                        let detail_json =
+                            serde_json::to_string(&detail).unwrap_or_else(|_| String::new());
+                        Some((
+                            first.id.clone(),
+                            detail_json,
+                            was_unread,
+                            db_seen,
+                            detail.envelope.folder_id.clone(),
+                            detail.envelope.subject.clone(),
+                            detail.envelope.flags,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Ok::<_, tenebraemail_core::MailError>((
+                    msgs_json,
+                    is_empty,
+                    raw_count,
+                    has_more,
+                    first_detail,
+                ))
+            })
+            .await;
+
+            let _ = qt_thread.queue(move |mut qobj| {
+                if reload_gen.load(Ordering::SeqCst) != req_gen {
+                    return;
+                }
+                match loaded {
+                    Ok(Ok((msgs_json, is_empty, raw_count, has_more, first_detail))) => {
+                        qobj.as_mut().rust_mut().loaded_message_count = raw_count;
+                        qobj.as_mut().set_has_more_messages(has_more);
+                        qobj.as_mut()
+                            .set_messages_json(QString::from(msgs_json.as_str()));
+                        if let Some((
+                            fid,
+                            detail_json,
+                            was_unread,
+                            db_seen,
+                            folder_id,
+                            subj,
+                            flags,
+                        )) = first_detail
+                        {
                             qobj.as_mut()
-                                .set_status_message(QString::from("Folder sync failed"));
+                                .set_selected_message_id(QString::from(fid.as_str()));
                             qobj.as_mut()
-                                .toast_message(QString::from(e.to_string().as_str()), true);
+                                .set_current_message_json(QString::from(detail_json.as_str()));
+                            if was_unread {
+                                let label = format!(
+                                    "Marking \"{}\" as read",
+                                    truncate_label(&subj, 36)
+                                );
+                                qobj.as_mut().enqueue_action(
+                                    PendingActionKind::SetMessageFlags {
+                                        message_id: fid,
+                                        folder_id,
+                                        orig_seen: db_seen,
+                                        flags,
+                                        label,
+                                        notify_on_success: false,
+                                    },
+                                );
+                            }
+                        } else {
+                            qobj.as_mut().set_selected_message_id(QString::from(""));
+                            qobj.as_mut().set_current_message_json(QString::from(""));
+                        }
+
+                        // If this remote folder has no cached messages yet, fetch it on demand.
+                        if is_empty
+                            && !*qobj.is_syncing()
+                            && !acct.is_empty()
+                            && acct != LOCAL_WELCOME_ACCOUNT_ID
+                            && !fld.is_empty()
+                        {
+                            let svc2 = qobj.rust().service.clone();
+                            let rt2 = qobj.rust().runtime.clone();
+                            let qt2 = qobj.qt_thread();
+                            qobj.as_mut().set_is_syncing(true);
+                            qobj.as_mut()
+                                .set_status_message(QString::from("Syncing folder…"));
+
+                            rt2.spawn(async move {
+                                let res = svc2.sync_folder(&acct, &fld, 50).await;
+                                let _ = qt2.queue(move |mut qobj| {
+                                    qobj.as_mut().set_is_syncing(false);
+                                    match res {
+                                        Ok(n) => {
+                                            qobj.as_mut().set_status_message(QString::from(
+                                                if n > 0 {
+                                                    format!("Loaded {n} message(s)")
+                                                } else {
+                                                    "Folder is empty".to_string()
+                                                }
+                                                .as_str(),
+                                            ));
+                                            qobj.as_mut().refresh_cache_stats();
+                                            let cur_a = qobj.selected_account_id().to_string();
+                                            qobj.as_mut().reload_folders(&cur_a);
+                                        }
+                                        Err(e) => {
+                                            qobj.as_mut().set_status_message(QString::from(
+                                                "Folder sync failed",
+                                            ));
+                                            qobj.as_mut().toast_message(
+                                                QString::from(e.to_string().as_str()),
+                                                true,
+                                            );
+                                        }
+                                    }
+                                });
+                            });
                         }
                     }
-                });
+                    Ok(Err(e)) => {
+                        qobj.as_mut()
+                            .set_error_message(QString::from(e.to_string().as_str()));
+                    }
+                    Err(e) => {
+                        qobj.as_mut().set_error_message(QString::from(
+                            format!("Folder load failed: {e}").as_str(),
+                        ));
+                    }
+                }
             });
-        }
+        });
     }
 
     pub fn select_message(
@@ -1208,6 +1777,131 @@ impl qobject::MailController {
             return;
         }
         self.as_mut().load_message_detail(&mid, allow_remote_images);
+    }
+
+    /// Autoloads the next page of older messages when the user scrolls near the bottom of the
+    /// message list: first serves any remaining older emails from the local encrypted cache,
+    /// then fetches the next page from the remote IMAP/JMAP server off the UI thread.
+    pub fn load_more_messages(mut self: Pin<&mut Self>) {
+        if *self.is_loading_more() || !*self.has_more_messages() {
+            return;
+        }
+        if !self.search_query().to_string().trim().is_empty() {
+            return;
+        }
+        let acct = self.selected_account_id().to_string();
+        let fld = self.selected_folder_id().to_string();
+        if acct.is_empty() || fld.is_empty() {
+            return;
+        }
+
+        let req_gen = self.rust().view_reload_gen.load(Ordering::SeqCst);
+        let cur_loaded = self.rust().loaded_message_count;
+        let cur_limit = self.rust().loaded_message_limit;
+        let next_limit = (cur_loaded as u32)
+            .saturating_add(LOAD_MORE_PAGE_SIZE)
+            .max(cur_limit.saturating_add(LOAD_MORE_PAGE_SIZE));
+
+        self.as_mut().set_is_loading_more(true);
+
+        let svc = self.rust().service.clone();
+        let rt = self.rust().runtime.clone();
+        let queue = self.rust().action_queue.clone();
+        let reload_gen = self.rust().view_reload_gen.clone();
+        let qt_thread = self.qt_thread();
+
+        rt.spawn(async move {
+            // Phase 1: check if local cache already holds more older messages beyond `cur_loaded`.
+            let cached_total = {
+                let svc_c = svc.clone();
+                let acct_c = acct.clone();
+                let fld_c = fld.clone();
+                tokio::task::spawn_blocking(move || {
+                    svc_c.count_folder_messages(&acct_c, &fld_c).unwrap_or(0) as usize
+                })
+                .await
+                .unwrap_or(0)
+            };
+
+            let mut fetched_remote = false;
+            let mut remote_has_more: Option<bool> = None;
+            let mut remote_error: Option<String> = None;
+
+            if cached_total <= cur_loaded {
+                // Phase 2: fetch the next page of older messages from IMAP/JMAP server.
+                match svc
+                    .fetch_older_folder_messages(&acct, &fld, cur_loaded, LOAD_MORE_PAGE_SIZE as usize)
+                    .await
+                {
+                    Ok((inserted, srv_more)) => {
+                        fetched_remote = inserted > 0;
+                        remote_has_more = Some(srv_more);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed loading older messages for {fld}: {e}");
+                        remote_error = Some(e.to_string());
+                        remote_has_more = Some(false);
+                    }
+                }
+            }
+
+            // Reload the expanded window from the WAL reader connection off the UI thread.
+            let loaded = {
+                let svc_r = svc.clone();
+                let acct_r = acct.clone();
+                let fld_r = fld.clone();
+                let queue_r = queue.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut msgs = svc_r.list_messages(&acct_r, &fld_r, next_limit, 0)?;
+                    let raw_count = msgs.len();
+                    let snap = queue_r.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
+                    apply_pending_message_overlays(&mut msgs, &snap);
+                    let msgs_json = serde_json::to_string(&msgs).unwrap_or_else(|_| "[]".into());
+                    let cached_after = svc_r
+                        .count_folder_messages(&acct_r, &fld_r)
+                        .unwrap_or(0) as usize;
+                    let has_more = match remote_has_more {
+                        Some(srv_more) => srv_more || cached_after > raw_count,
+                        None => compute_has_more(&svc_r, &acct_r, &fld_r, raw_count),
+                    };
+                    Ok::<_, tenebraemail_core::MailError>((msgs_json, raw_count, has_more))
+                })
+                .await
+            };
+
+            let _ = qt_thread.queue(move |mut qobj| {
+                if reload_gen.load(Ordering::SeqCst) != req_gen {
+                    return;
+                }
+                qobj.as_mut().set_is_loading_more(false);
+                match loaded {
+                    Ok(Ok((msgs_json, raw_count, has_more))) => {
+                        qobj.as_mut().rust_mut().loaded_message_limit = next_limit;
+                        qobj.as_mut().rust_mut().loaded_message_count = raw_count;
+                        qobj.as_mut().set_has_more_messages(has_more);
+                        qobj.as_mut()
+                            .set_messages_json(QString::from(msgs_json.as_str()));
+                        if fetched_remote {
+                            qobj.as_mut().refresh_cache_stats();
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        qobj.as_mut().set_has_more_messages(false);
+                        qobj.as_mut()
+                            .set_status_message(QString::from(format!("Load more failed: {e}").as_str()));
+                    }
+                    Err(e) => {
+                        qobj.as_mut().set_has_more_messages(false);
+                        qobj.as_mut()
+                            .set_status_message(QString::from(format!("Load more failed: {e}").as_str()));
+                    }
+                }
+                if let Some(err) = remote_error {
+                    qobj.as_mut()
+                        .set_status_message(QString::from(format!("Could not load older messages: {err}").as_str()));
+                }
+            });
+        });
     }
 
     pub fn search_messages(mut self: Pin<&mut Self>, query: QString) {
@@ -1596,6 +2290,140 @@ impl qobject::MailController {
             .enqueue_action(PendingActionKind::DeleteMessages { items, label });
     }
 
+    /// Moves one or more messages to `target_folder_id` via the immediate FIFO action queue.
+    pub fn move_messages_json(
+        mut self: Pin<&mut Self>,
+        message_ids_json: QString,
+        target_folder_id: QString,
+    ) {
+        let target_id = target_folder_id.to_string();
+        if target_id.is_empty() {
+            return;
+        }
+        let Ok(ids) = serde_json::from_str::<Vec<String>>(&message_ids_json.to_string()) else {
+            return;
+        };
+        let mut unique_ids = Vec::with_capacity(ids.len());
+        let mut seen_ids = HashSet::with_capacity(ids.len());
+        for mid in ids {
+            if !mid.is_empty() && seen_ids.insert(mid.clone()) {
+                unique_ids.push(mid);
+            }
+        }
+        if unique_ids.is_empty() {
+            return;
+        }
+
+        let svc = self.rust().service.clone();
+        let Ok(metas) = svc.get_messages_meta_batch(&unique_ids) else {
+            return;
+        };
+        let Some((_, acct_id, _, _, _)) = metas.first() else {
+            return;
+        };
+        let target_folder_name = svc
+            .list_folders(acct_id)
+            .ok()
+            .and_then(|flds| {
+                flds.into_iter()
+                    .find(|f| f.id == target_id && f.selectable)
+                    .map(|f| f.name)
+            });
+        let Some(target_name) = target_folder_name else {
+            self.as_mut()
+                .toast_message(QString::from("Cannot move messages into this folder"), true);
+            return;
+        };
+
+        let items: Vec<(String, String, bool)> = {
+            let q = self
+                .rust()
+                .action_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            metas
+                .into_iter()
+                .filter(|(mid, _, fld_id, _, _)| {
+                    fld_id != &target_id
+                        && !q.pending_deletes.contains_key(mid)
+                        && !q.pending_moves.contains_key(mid)
+                })
+                .map(|(mid, _, fld_id, _, db_flags)| {
+                    let eff_seen = q
+                        .pending_flag_overrides
+                        .get(&mid)
+                        .map(|(_, _, f)| f.seen)
+                        .unwrap_or(db_flags.seen);
+                    (mid, fld_id, !eff_seen)
+                })
+                .collect()
+        };
+        if items.is_empty() {
+            return;
+        }
+        let label = if items.len() == 1 {
+            format!("Moving message to {}", truncate_label(&target_name, 26))
+        } else {
+            format!(
+                "Moving {} messages to {}",
+                items.len(),
+                truncate_label(&target_name, 24)
+            )
+        };
+        self.as_mut().enqueue_action(PendingActionKind::MoveMessages {
+            items,
+            target_folder_id: target_id,
+            target_folder_name: target_name,
+            label,
+        });
+    }
+
+    /// Marks one or more messages as Spam by moving them to the account's Spam/Junk folder
+    /// (or moves them back to Inbox if already in Spam/Junk).
+    pub fn mark_messages_spam_json(mut self: Pin<&mut Self>, message_ids_json: QString) {
+        let Ok(ids) = serde_json::from_str::<Vec<String>>(&message_ids_json.to_string()) else {
+            return;
+        };
+        let Some(first_id) = ids.iter().find(|s| !s.is_empty()) else {
+            return;
+        };
+        let svc = self.rust().service.clone();
+        let Ok(metas) = svc.get_messages_meta_batch(&[first_id.clone()]) else {
+            return;
+        };
+        let Some((_, acct_id, src_fld_id, _, _)) = metas.first() else {
+            return;
+        };
+        let Ok(folders) = svc.list_folders(acct_id) else {
+            return;
+        };
+        let junk = folders
+            .iter()
+            .find(|f| f.role == FolderRole::Junk && f.selectable)
+            .or_else(|| folders.iter().find(|f| f.role == FolderRole::Junk));
+        let in_junk = junk.map(|j| &j.id == src_fld_id).unwrap_or(false);
+        let target_id = if in_junk {
+            folders
+                .iter()
+                .find(|f| f.role == FolderRole::Inbox && f.selectable)
+                .map(|f| f.id.clone())
+        } else {
+            junk.map(|j| j.id.clone())
+        };
+        match target_id {
+            Some(tid) => {
+                self.as_mut()
+                    .move_messages_json(message_ids_json, QString::from(tid.as_str()));
+            }
+            None => {
+                self.as_mut().toast_message(
+                    QString::from("No Spam / Junk folder found for this account"),
+                    true,
+                );
+            }
+        }
+    }
+
     /// Enqueues Mark Read / Mark Unread for multiple selected messages in ONE O(1) UI pass.
     pub fn set_messages_read_json(
         mut self: Pin<&mut Self>,
@@ -1804,6 +2632,11 @@ impl qobject::MailController {
                 .unwrap_or_else(|e| e.into_inner());
             let count = q.total_count();
             q.epoch = q.epoch.wrapping_add(1);
+            for mut staged in q.staged.drain(..) {
+                if let Some(abort) = staged.timer_abort.take() {
+                    abort.abort();
+                }
+            }
             q.pending.clear();
             q.active = None;
             if let Some(abort) = q.active_abort.take() {
@@ -1811,6 +2644,7 @@ impl qobject::MailController {
             }
             q.worker_running = false;
             q.pending_deletes.clear();
+            q.pending_moves.clear();
             q.pending_empty_folder_ids.clear();
             q.pending_flag_overrides.clear();
             count
@@ -1818,6 +2652,8 @@ impl qobject::MailController {
         tracing::warn!("Cleared {cleared_count} pending mail action(s) from queue");
         self.as_mut().set_pending_action_count(0);
         self.as_mut().set_pending_action_summary(QString::from(""));
+        self.as_mut().set_undo_banner_visible(false);
+        self.as_mut().set_undo_banner_text(QString::from(""));
         self.as_mut()
             .set_status_message(QString::from("Pending actions cancelled"));
         let acct = self.selected_account_id().to_string();
@@ -1826,9 +2662,170 @@ impl qobject::MailController {
         }
     }
 
+    /// Cancels the most recent undoable action that is still within its grace period,
+    /// restoring any deleted/moved/flagged messages directly from the local encrypted cache
+    /// (or reopening the Composer with the exact draft if undoing a delayed Send).
+    pub fn undo_last_action(mut self: Pin<&mut Self>) {
+        let (undone_opt, count, summary, banner) = {
+            let mut q = self
+                .rust()
+                .action_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(mut last) = q.staged.pop_back() else {
+                return;
+            };
+            if let Some(abort) = last.timer_abort.take() {
+                abort.abort();
+            }
+            match &last.action {
+                PendingActionKind::DeleteMessages { items, .. } => {
+                    for (m, _, _) in items {
+                        if !q.any_remaining_references_delete(m) {
+                            q.pending_deletes.remove(m);
+                        }
+                    }
+                }
+                PendingActionKind::MoveMessages { items, .. } => {
+                    for (m, _, _) in items {
+                        if !q.any_remaining_references_move(m) {
+                            q.pending_moves.remove(m);
+                        }
+                    }
+                }
+                PendingActionKind::EmptyTrash {
+                    trash_folder_id, ..
+                } => {
+                    if !q.any_remaining_references_empty_trash(trash_folder_id) {
+                        q.pending_empty_folder_ids.remove(trash_folder_id);
+                    }
+                }
+                PendingActionKind::SetMessageFlags { message_id, .. } => {
+                    if !q.any_remaining_references_flag(message_id) {
+                        q.pending_flag_overrides.remove(message_id);
+                    }
+                }
+                PendingActionKind::SetMessagesRead { items, .. }
+                | PendingActionKind::SetMessagesStarred { items, .. } => {
+                    for (m, _, _, _) in items {
+                        if !q.any_remaining_references_flag(m) {
+                            q.pending_flag_overrides.remove(m);
+                        }
+                    }
+                }
+                PendingActionKind::SendDraft { .. }
+                | PendingActionKind::SaveDraftRemote { .. }
+                | PendingActionKind::DeleteDraftRemote { .. } => {}
+            }
+            (
+                Some(last.action),
+                q.total_count(),
+                q.summary(),
+                q.latest_undo_banner(),
+            )
+        };
+
+        self.as_mut().set_pending_action_count(count);
+        self.as_mut()
+            .set_pending_action_summary(QString::from(summary.as_str()));
+        self.as_mut().set_undo_banner_visible(banner.0);
+        self.as_mut()
+            .set_undo_banner_text(QString::from(banner.1.as_str()));
+        self.as_mut().set_undo_banner_duration_ms(banner.2);
+        self.as_mut().set_undo_banner_token(banner.3);
+
+        if let Some(undone) = undone_opt {
+            match undone {
+                PendingActionKind::SendDraft { draft, .. } => {
+                    self.as_mut()
+                        .set_status_message(QString::from("Send cancelled — draft reopened"));
+                    self.as_mut().toast_message(
+                        QString::from("Send undone — message reopened in Composer"),
+                        false,
+                    );
+                    if let Ok(j) = serde_json::to_string(&draft) {
+                        self.as_mut().compose_ready(QString::from(j.as_str()));
+                    }
+                }
+                _ => {
+                    self.as_mut().set_status_message(QString::from("Action undone"));
+                    let acct = self.selected_account_id().to_string();
+                    if !acct.is_empty() {
+                        self.as_mut().reload_folders(&acct);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Immediately promotes all staged undo actions into the FIFO execution queue (aborting
+    /// their grace-period timers) so they execute right away — invoked when closing the app
+    /// or clicking Dismiss on the undo banner.
+    pub fn flush_staged_undo_actions_now(mut self: Pin<&mut Self>) {
+        let (should_spawn, epoch, count, summary) = {
+            let mut q = self
+                .rust()
+                .action_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.staged.is_empty() {
+                return;
+            }
+            while let Some(mut s) = q.staged.pop_front() {
+                if let Some(abort) = s.timer_abort.take() {
+                    abort.abort();
+                }
+                q.pending.push_back(s.action);
+            }
+            let spawn = !q.worker_running && !q.pending.is_empty();
+            if spawn {
+                q.worker_running = true;
+            }
+            (spawn, q.epoch, q.total_count(), q.summary())
+        };
+
+        self.as_mut().set_undo_banner_visible(false);
+        self.as_mut().set_undo_banner_text(QString::from(""));
+        self.as_mut().set_pending_action_count(count);
+        self.as_mut()
+            .set_pending_action_summary(QString::from(summary.as_str()));
+        if !summary.is_empty() {
+            self.as_mut()
+                .set_status_message(QString::from(format!("{summary}…").as_str()));
+        }
+
+        if should_spawn {
+            spawn_action_worker(
+                self.rust().service.clone(),
+                self.rust().runtime.clone(),
+                self.rust().action_queue.clone(),
+                self.qt_thread(),
+                epoch,
+            );
+        }
+    }
+
     fn enqueue_action(mut self: Pin<&mut Self>, action: PendingActionKind) {
+        let skip_folder_reload = matches!(
+            action,
+            PendingActionKind::SaveDraftRemote { .. } | PendingActionKind::SendDraft { .. }
+        );
+        let undo_secs = AppearanceConfig::clamp_undo_delay_secs(
+            self.rust().service.config_snapshot().appearance.undo_delay_secs,
+        );
+        let stage_for_undo = action.is_undoable() && undo_secs > 0;
         let cur_selected_mid = self.selected_message_id().to_string();
-        let (should_spawn, count, summary, epoch, clear_selected_msg, cleared_folder) = {
+
+        let (
+            should_spawn,
+            staged_token_opt,
+            count,
+            summary,
+            epoch,
+            clear_selected_msg,
+            cleared_folder,
+            banner,
+        ) = {
             let mut q = self
                 .rust()
                 .action_queue
@@ -1847,6 +2844,27 @@ impl qobject::MailController {
                     }
                     (hit_sel, None)
                 }
+                PendingActionKind::MoveMessages {
+                    items,
+                    target_folder_id,
+                    ..
+                } => {
+                    let mut hit_sel = false;
+                    for (mid, src_fld_id, was_unread) in items {
+                        q.pending_moves.insert(
+                            mid.clone(),
+                            (src_fld_id.clone(), target_folder_id.clone(), *was_unread),
+                        );
+                        q.pending_flag_overrides.remove(mid);
+                        if mid == &cur_selected_mid {
+                            hit_sel = true;
+                        }
+                    }
+                    (hit_sel, None)
+                }
+                PendingActionKind::SaveDraftRemote { .. }
+                | PendingActionKind::DeleteDraftRemote { .. }
+                | PendingActionKind::SendDraft { .. } => (false, None),
                 PendingActionKind::SetMessageFlags {
                     message_id,
                     folder_id,
@@ -1885,18 +2903,35 @@ impl qobject::MailController {
                     (false, Some(trash_folder_id.clone()))
                 }
             };
-            q.pending.push_back(action);
-            let spawn = !q.worker_running;
-            if spawn {
-                q.worker_running = true;
-            }
+
+            let (spawn, tok_opt) = if stage_for_undo {
+                q.next_undo_token += 1;
+                let tok = q.next_undo_token;
+                q.staged.push_back(StagedUndoAction {
+                    token: tok,
+                    action,
+                    duration_ms: (undo_secs * 1000) as i64,
+                    timer_abort: None,
+                });
+                (false, Some(tok))
+            } else {
+                q.pending.push_back(action);
+                let spawn = !q.worker_running;
+                if spawn {
+                    q.worker_running = true;
+                }
+                (spawn, None)
+            };
+
             (
                 spawn,
+                tok_opt,
                 q.total_count(),
                 q.summary(),
                 q.epoch,
                 clear_sel,
                 cleared_fld,
+                q.latest_undo_banner(),
             )
         };
 
@@ -1905,6 +2940,11 @@ impl qobject::MailController {
             .set_pending_action_summary(QString::from(summary.as_str()));
         self.as_mut()
             .set_status_message(QString::from(format!("{summary}…").as_str()));
+        self.as_mut().set_undo_banner_visible(banner.0);
+        self.as_mut()
+            .set_undo_banner_text(QString::from(banner.1.as_str()));
+        self.as_mut().set_undo_banner_duration_ms(banner.2);
+        self.as_mut().set_undo_banner_token(banner.3);
 
         // Apply optimistic UI update immediately (once for the whole batch!).
         if clear_selected_msg {
@@ -1920,278 +2960,72 @@ impl qobject::MailController {
             }
         }
         let acct = self.selected_account_id().to_string();
-        if !acct.is_empty() {
+        if !acct.is_empty() && !skip_folder_reload {
             // reload_folders updates both optimistic unread counts AND calls reload_messages once.
             self.as_mut().reload_folders(&acct);
         }
 
-        if should_spawn {
+        if let Some(tok) = staged_token_opt {
             let svc = self.rust().service.clone();
             let rt = self.rust().runtime.clone();
+            let rt_for_worker = rt.clone();
             let queue = self.rust().action_queue.clone();
             let qt_thread = self.qt_thread();
 
-            rt.spawn(async move {
-                loop {
-                    let (next_action, start_count, start_summary) = {
-                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                        if q.epoch != epoch {
-                            return;
-                        }
-                        match q.pending.pop_front() {
-                            Some(act) => {
-                                q.active = Some(act.clone());
-                                (act, q.total_count(), q.summary())
-                            }
-                            None => {
-                                q.active = None;
-                                q.active_abort = None;
-                                q.worker_running = false;
-                                let _ = qt_thread.queue(move |mut qobj| {
-                                    qobj.as_mut().set_pending_action_count(0);
-                                    qobj.as_mut()
-                                        .set_pending_action_summary(QString::from(""));
-                                });
-                                return;
-                            }
-                        }
-                    };
-
-                    let start_summary_ui = start_summary.clone();
-                    let _ = qt_thread.queue(move |mut qobj| {
-                        qobj.as_mut().set_pending_action_count(start_count);
-                        qobj.as_mut()
-                            .set_pending_action_summary(QString::from(start_summary_ui.as_str()));
-                    });
-
-                    // Execute the remote + cache commit inside an abortable child task so
-                    // clear_action_queue() can stop it immediately on forced exit.
-                    let svc_task = svc.clone();
-                    let action_for_task = next_action.clone();
-                    let handle = tokio::spawn(async move {
-                        match action_for_task {
-                            PendingActionKind::DeleteMessages { items, .. } => {
-                                let ids: Vec<String> =
-                                    items.into_iter().map(|(m, _, _)| m).collect();
-                                svc_task
-                                    .delete_messages(&ids)
-                                    .await
-                                    .map(|(count, moved_to_trash)| {
-                                        if moved_to_trash {
-                                            if count == 1 {
-                                                "Message moved to Trash".to_string()
-                                            } else {
-                                                format!("{count} messages moved to Trash")
-                                            }
-                                        } else if count == 1 {
-                                            "Message permanently deleted".to_string()
-                                        } else {
-                                            format!("{count} messages permanently deleted")
-                                        }
-                                    })
-                            }
-                            PendingActionKind::SetMessageFlags {
-                                message_id,
-                                flags,
-                                notify_on_success,
-                                ..
-                            } => svc_task.set_message_flags(&message_id, flags).await.map(|()| {
-                                if notify_on_success {
-                                    "Updated message flags".to_string()
-                                } else {
-                                    String::new()
-                                }
-                            }),
-                            PendingActionKind::SetMessagesRead { items, seen, .. } => {
-                                let ids: Vec<String> =
-                                    items.into_iter().map(|(m, _, _, _)| m).collect();
-                                svc_task.set_messages_read(&ids, seen).await.map(|count| {
-                                    if seen {
-                                        format!("Marked {count} message(s) as read")
-                                    } else {
-                                        format!("Marked {count} message(s) as unread")
-                                    }
-                                })
-                            }
-                            PendingActionKind::SetMessagesStarred { items, flagged, .. } => {
-                                let ids: Vec<String> =
-                                    items.into_iter().map(|(m, _, _, _)| m).collect();
-                                svc_task
-                                    .set_messages_starred(&ids, flagged)
-                                    .await
-                                    .map(|count| {
-                                        if flagged {
-                                            format!("Starred {count} message(s)")
-                                        } else {
-                                            format!("Unstarred {count} message(s)")
-                                        }
-                                    })
-                            }
-                            PendingActionKind::EmptyTrash { account_id, .. } => {
-                                svc_task.empty_trash(&account_id).await.map(|removed| {
-                                    if removed == 0 {
-                                        "Trash is already empty".to_string()
-                                    } else if removed == 1 {
-                                        "Trash emptied (1 message permanently deleted)".to_string()
-                                    } else {
-                                        format!(
-                                            "Trash emptied ({removed} messages permanently deleted)"
-                                        )
-                                    }
-                                })
-                            }
-                        }
-                    });
-
-                    {
-                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                        if q.epoch != epoch {
-                            handle.abort();
-                            return;
-                        }
-                        q.active_abort = Some(handle.abort_handle());
+            let timer_handle = rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(undo_secs)).await;
+                let (spawn_now, next_banner, next_count, next_summary) = {
+                    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    if q.epoch != epoch {
+                        return;
                     }
-
-                    let outcome = match handle.await {
-                        Ok(res) => res.map_err(|e| e.to_string()),
-                        Err(join_err) if join_err.is_cancelled() => return,
-                        Err(join_err) => Err(format!("Action task panicked: {join_err}")),
+                    let Some(pos) = q.staged.iter().position(|s| s.token == tok) else {
+                        return;
                     };
-
-                    let (remaining_count, next_summary, finished_mid, was_delete) = {
-                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                        if q.epoch != epoch {
-                            return;
-                        }
-                        q.active = None;
-                        q.active_abort = None;
-                        let (mid, is_del) = match &next_action {
-                            PendingActionKind::DeleteMessages { items, .. } => {
-                                for (m, _, _) in items {
-                                    if !q.pending.iter().any(|a| a.references_delete(m)) {
-                                        q.pending_deletes.remove(m);
-                                    }
-                                }
-                                (String::new(), true)
-                            }
-                            PendingActionKind::SetMessageFlags {
-                                message_id, flags, ..
-                            } => {
-                                if !q.pending.iter().any(|a| a.references_flag(message_id)) {
-                                    q.pending_flag_overrides.remove(message_id);
-                                }
-                                if outcome.is_ok() {
-                                    if let Some((_, was_unread)) =
-                                        q.pending_deletes.get_mut(message_id)
-                                    {
-                                        *was_unread = !flags.seen;
-                                    }
-                                }
-                                (message_id.clone(), false)
-                            }
-                            PendingActionKind::SetMessagesRead { items, seen, .. } => {
-                                for (m, _, _, _) in items {
-                                    if !q.pending.iter().any(|a| a.references_flag(m)) {
-                                        q.pending_flag_overrides.remove(m);
-                                    }
-                                    if outcome.is_ok() {
-                                        if let Some((_, was_unread)) = q.pending_deletes.get_mut(m)
-                                        {
-                                            *was_unread = !*seen;
-                                        }
-                                    }
-                                }
-                                (String::new(), false)
-                            }
-                            PendingActionKind::SetMessagesStarred { items, .. } => {
-                                for (m, _, _, _) in items {
-                                    if !q.pending.iter().any(|a| a.references_flag(m)) {
-                                        q.pending_flag_overrides.remove(m);
-                                    }
-                                }
-                                (String::new(), false)
-                            }
-                            PendingActionKind::EmptyTrash {
-                                trash_folder_id, ..
-                            } => {
-                                let still_empty = q.pending.iter().any(|a| {
-                                    matches!(
-                                        a,
-                                        PendingActionKind::EmptyTrash {
-                                            trash_folder_id: f,
-                                            ..
-                                        }
-                                        if f == trash_folder_id
-                                    )
-                                });
-                                if !still_empty {
-                                    q.pending_empty_folder_ids.remove(trash_folder_id);
-                                }
-                                (String::new(), true)
-                            }
-                        };
-                        (q.total_count(), q.summary(), mid, is_del)
-                    };
-
-                    match &outcome {
-                        Ok(done_msg) => {
-                            tracing::info!(
-                                "Committed queued action '{}' ({} remaining)",
-                                next_action.label(),
-                                remaining_count
-                            );
-                            let done_msg = done_msg.clone();
-                            let _ = qt_thread.queue(move |mut qobj| {
-                                qobj.as_mut().set_pending_action_count(remaining_count);
-                                qobj.as_mut().set_pending_action_summary(QString::from(
-                                    next_summary.as_str(),
-                                ));
-                                if was_delete {
-                                    qobj.as_mut().refresh_cache_stats();
-                                }
-                                let acct = qobj.selected_account_id().to_string();
-                                if !acct.is_empty() {
-                                    qobj.as_mut().reload_folders(&acct);
-                                    if !was_delete
-                                        && !finished_mid.is_empty()
-                                        && qobj.selected_message_id().to_string() == finished_mid
-                                    {
-                                        qobj.as_mut().load_message_detail(&finished_mid, false);
-                                    }
-                                }
-                                if !done_msg.is_empty() {
-                                    qobj.as_mut()
-                                        .set_status_message(QString::from(done_msg.as_str()));
-                                    if was_delete {
-                                        qobj.as_mut()
-                                            .toast_message(QString::from(done_msg.as_str()), false);
-                                    }
-                                } else if remaining_count == 0 {
-                                    qobj.as_mut().set_status_message(QString::from("Ready"));
-                                }
-                            });
-                        }
-                        Err(e) => {
-                            let err_msg = format!("{} failed: {e}", next_action.label());
-                            tracing::error!("{err_msg}");
-                            let _ = qt_thread.queue(move |mut qobj| {
-                                qobj.as_mut().set_pending_action_count(remaining_count);
-                                qobj.as_mut().set_pending_action_summary(QString::from(
-                                    next_summary.as_str(),
-                                ));
-                                qobj.as_mut()
-                                    .set_status_message(QString::from("Action failed"));
-                                qobj.as_mut()
-                                    .toast_message(QString::from(err_msg.as_str()), true);
-                                let acct = qobj.selected_account_id().to_string();
-                                if !acct.is_empty() {
-                                    qobj.as_mut().reload_folders(&acct);
-                                }
-                            });
-                        }
+                    let staged = q.staged.remove(pos).unwrap();
+                    q.pending.push_back(staged.action);
+                    let spawn = !q.worker_running;
+                    if spawn {
+                        q.worker_running = true;
                     }
+                    (spawn, q.latest_undo_banner(), q.total_count(), q.summary())
+                };
+
+                let qt_ui = qt_thread.clone();
+                let _ = qt_ui.queue(move |mut qobj| {
+                    qobj.as_mut().set_undo_banner_visible(next_banner.0);
+                    qobj.as_mut()
+                        .set_undo_banner_text(QString::from(next_banner.1.as_str()));
+                    qobj.as_mut().set_undo_banner_duration_ms(next_banner.2);
+                    qobj.as_mut().set_undo_banner_token(next_banner.3);
+                    qobj.as_mut().set_pending_action_count(next_count);
+                    qobj.as_mut()
+                        .set_pending_action_summary(QString::from(next_summary.as_str()));
+                });
+
+                if spawn_now {
+                    spawn_action_worker(svc, rt_for_worker, queue, qt_thread, epoch);
                 }
             });
+
+            let mut q = self
+                .rust()
+                .action_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = q.staged.iter_mut().find(|s| s.token == tok) {
+                entry.timer_abort = Some(timer_handle.abort_handle());
+            } else {
+                timer_handle.abort();
+            }
+        } else if should_spawn {
+            spawn_action_worker(
+                self.rust().service.clone(),
+                self.rust().runtime.clone(),
+                self.rust().action_queue.clone(),
+                self.qt_thread(),
+                epoch,
+            );
         }
     }
 
@@ -2406,7 +3240,33 @@ impl qobject::MailController {
             Ok(draft) => match svc.save_draft(draft) {
                 Ok(saved) => {
                     self.as_mut().refresh_drafts();
-                    QString::from(saved.id.as_str())
+                    let draft_id = saved.id.clone();
+                    let is_remote = !saved.account_id.is_empty()
+                        && saved.account_id != LOCAL_WELCOME_ACCOUNT_ID;
+                    if is_remote {
+                        // Coalesce any older queued SaveDraftRemote for the same draft_id.
+                        {
+                            let mut q = self
+                                .rust()
+                                .action_queue
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            q.pending.retain(|a| {
+                                !matches!(
+                                    a,
+                                    PendingActionKind::SaveDraftRemote { draft_id: did, .. }
+                                    if did == &draft_id
+                                )
+                            });
+                        }
+                        self.as_mut()
+                            .enqueue_action(PendingActionKind::SaveDraftRemote {
+                                draft_id: draft_id.clone(),
+                                label: "Saving draft to remote Drafts folder".to_string(),
+                                notify_on_success: false,
+                            });
+                    }
+                    QString::from(draft_id.as_str())
                 }
                 Err(e) => {
                     self.as_mut()
@@ -2423,43 +3283,54 @@ impl qobject::MailController {
     }
 
     pub fn delete_draft(mut self: Pin<&mut Self>, draft_id: QString) {
-        let svc = self.rust().service.clone();
-        if svc.delete_draft(&draft_id.to_string()).is_ok() {
-            self.as_mut().refresh_drafts();
+        let did = draft_id.to_string();
+        if did.is_empty() {
+            return;
         }
+        // Queue remote + local draft deletion in FIFO order (so any in-flight SaveDraftRemote
+        // finishes first and gets removed cleanly from the server too).
+        self.as_mut()
+            .enqueue_action(PendingActionKind::DeleteDraftRemote {
+                draft_id: did,
+                label: "Deleting draft".to_string(),
+            });
     }
 
     pub fn send_draft_json(mut self: Pin<&mut Self>, draft_json: QString) {
         let svc = self.rust().service.clone();
-        let rt = self.rust().runtime.clone();
-        let qt_thread = self.qt_thread();
         let raw = draft_json.to_string();
+        let draft = match parse_draft_payload(&raw) {
+            Ok(d) => d,
+            Err(e) => {
+                self.as_mut()
+                    .toast_message(QString::from(e.to_string().as_str()), true);
+                return;
+            }
+        };
+        // Validate recipients, headers, and attachments up front so any error shows immediately
+        // inside the composer before closing it or starting the undo countdown.
+        if let Err(e) = svc.validate_draft_for_send(&draft) {
+            self.as_mut()
+                .toast_message(QString::from(e.to_string().as_str()), true);
+            return;
+        }
 
+        let label = {
+            let subj = draft.subject.trim();
+            if !subj.is_empty() {
+                format!("Sending \"{}\"", truncate_label(subj, 32))
+            } else if let Some(first_to) = draft.to.first().filter(|s| !s.trim().is_empty()) {
+                format!("Sending to {}", truncate_label(first_to.trim(), 28))
+            } else {
+                "Sending message".to_string()
+            }
+        };
+
+        // Close composer immediately; the SendDraft action enters the undo grace period
+        // (or executes right away if undo_delay_secs == 0).
+        self.as_mut().message_sent_ok(QString::from(""));
         self.as_mut()
-            .set_status_message(QString::from("Sending message over TLS…"));
-
-        rt.spawn(async move {
-            let outcome = match parse_draft_payload(&raw) {
-                Ok(draft) => svc.send_draft(&draft).await,
-                Err(e) => Err(e),
-            };
-            let _ = qt_thread.queue(move |mut qobj| match outcome {
-                Ok(msg_id) => {
-                    qobj.as_mut().set_status_message(QString::from("Message sent"));
-                    qobj.as_mut().toast_message(QString::from("Message sent successfully"), false);
-                    qobj.as_mut().message_sent_ok(QString::from(msg_id.as_str()));
-                    qobj.as_mut().refresh_drafts();
-                    qobj.as_mut().refresh_cache_stats();
-                    let acct = qobj.selected_account_id().to_string();
-                    qobj.as_mut().reload_folders(&acct);
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    qobj.as_mut().set_status_message(QString::from("Send failed"));
-                    qobj.as_mut().toast_message(QString::from(msg.as_str()), true);
-                }
-            });
-        });
+            .enqueue_action(PendingActionKind::SendDraft { draft, label });
     }
 
     pub fn autocomplete_contacts(&self, prefix: QString) -> QString {
@@ -2955,6 +3826,328 @@ fn parse_draft_payload(raw: &str) -> tenebraemail_core::Result<DraftMessage> {
                     .collect()
             })
             .unwrap_or_default(),
+        remote_draft_uid: v["remote_draft_uid"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         updated_at: chrono::Utc::now(),
     })
+}
+
+fn spawn_action_worker(
+    svc: Arc<MailService>,
+    rt: Arc<tokio::runtime::Runtime>,
+    queue: Arc<Mutex<ActionQueueState>>,
+    qt_thread: cxx_qt::CxxQtThread<qobject::MailController>,
+    epoch: u64,
+) {
+    rt.spawn(async move {
+        loop {
+            let (next_action, start_count, start_summary) = {
+                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.epoch != epoch {
+                    return;
+                }
+                match q.pending.pop_front() {
+                    Some(act) => {
+                        q.active = Some(act.clone());
+                        (act, q.total_count(), q.summary())
+                    }
+                    None => {
+                        q.active = None;
+                        q.active_abort = None;
+                        q.worker_running = false;
+                        let rem_count = q.total_count();
+                        let rem_summary = q.summary();
+                        let _ = qt_thread.queue(move |mut qobj| {
+                            qobj.as_mut().set_pending_action_count(rem_count);
+                            qobj.as_mut()
+                                .set_pending_action_summary(QString::from(rem_summary.as_str()));
+                        });
+                        return;
+                    }
+                }
+            };
+
+            let start_summary_ui = start_summary.clone();
+            let _ = qt_thread.queue(move |mut qobj| {
+                qobj.as_mut().set_pending_action_count(start_count);
+                qobj.as_mut()
+                    .set_pending_action_summary(QString::from(start_summary_ui.as_str()));
+            });
+
+            // Execute the remote + cache commit inside an abortable child task so
+            // clear_action_queue() can stop it immediately on forced exit.
+            let svc_task = svc.clone();
+            let action_for_task = next_action.clone();
+            let handle = tokio::spawn(async move {
+                match action_for_task {
+                    PendingActionKind::DeleteMessages { items, .. } => {
+                        let ids: Vec<String> = items.into_iter().map(|(m, _, _)| m).collect();
+                        svc_task
+                            .delete_messages(&ids)
+                            .await
+                            .map(|(count, moved_to_trash)| {
+                                if moved_to_trash {
+                                    if count == 1 {
+                                        "Message moved to Trash".to_string()
+                                    } else {
+                                        format!("{count} messages moved to Trash")
+                                    }
+                                } else if count == 1 {
+                                    "Message permanently deleted".to_string()
+                                } else {
+                                    format!("{count} messages permanently deleted")
+                                }
+                            })
+                    }
+                    PendingActionKind::SetMessageFlags {
+                        message_id,
+                        flags,
+                        notify_on_success,
+                        ..
+                    } => svc_task.set_message_flags(&message_id, flags).await.map(|()| {
+                        if notify_on_success {
+                            "Updated message flags".to_string()
+                        } else {
+                            String::new()
+                        }
+                    }),
+                    PendingActionKind::SetMessagesRead { items, seen, .. } => {
+                        let ids: Vec<String> = items.into_iter().map(|(m, _, _, _)| m).collect();
+                        svc_task.set_messages_read(&ids, seen).await.map(|count| {
+                            if seen {
+                                format!("Marked {count} message(s) as read")
+                            } else {
+                                format!("Marked {count} message(s) as unread")
+                            }
+                        })
+                    }
+                    PendingActionKind::SetMessagesStarred { items, flagged, .. } => {
+                        let ids: Vec<String> = items.into_iter().map(|(m, _, _, _)| m).collect();
+                        svc_task
+                            .set_messages_starred(&ids, flagged)
+                            .await
+                            .map(|count| {
+                                if flagged {
+                                    format!("Starred {count} message(s)")
+                                } else {
+                                    format!("Unstarred {count} message(s)")
+                                }
+                            })
+                    }
+                    PendingActionKind::EmptyTrash { account_id, .. } => {
+                        svc_task.empty_trash(&account_id).await.map(|removed| {
+                            if removed == 0 {
+                                "Trash is already empty".to_string()
+                            } else if removed == 1 {
+                                "Trash emptied (1 message permanently deleted)".to_string()
+                            } else {
+                                format!("Trash emptied ({removed} messages permanently deleted)")
+                            }
+                        })
+                    }
+                    PendingActionKind::MoveMessages {
+                        items,
+                        target_folder_id,
+                        target_folder_name,
+                        ..
+                    } => {
+                        let ids: Vec<String> = items.into_iter().map(|(m, _, _)| m).collect();
+                        svc_task
+                            .move_messages(&ids, &target_folder_id)
+                            .await
+                            .map(|count| {
+                                if count == 1 {
+                                    format!("Moved message to {target_folder_name}")
+                                } else {
+                                    format!("Moved {count} messages to {target_folder_name}")
+                                }
+                            })
+                    }
+                    PendingActionKind::SaveDraftRemote {
+                        draft_id,
+                        notify_on_success,
+                        ..
+                    } => svc_task.sync_draft_remote(&draft_id).await.map(|_| {
+                        if notify_on_success {
+                            "Draft saved to remote Drafts folder".to_string()
+                        } else {
+                            String::new()
+                        }
+                    }),
+                    PendingActionKind::DeleteDraftRemote { draft_id, .. } => svc_task
+                        .delete_draft_and_remote(&draft_id)
+                        .await
+                        .map(|()| "Draft deleted".to_string()),
+                    PendingActionKind::SendDraft { draft, .. } => svc_task
+                        .send_draft(&draft)
+                        .await
+                        .map(|_| "Message sent successfully".to_string()),
+                }
+            });
+
+            {
+                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.epoch != epoch {
+                    handle.abort();
+                    return;
+                }
+                q.active_abort = Some(handle.abort_handle());
+            }
+
+            let outcome = match handle.await {
+                Ok(res) => res.map_err(|e| e.to_string()),
+                Err(join_err) if join_err.is_cancelled() => return,
+                Err(join_err) => Err(format!("Action task panicked: {join_err}")),
+            };
+
+            let (remaining_count, next_summary, finished_mid, refresh_cache, refresh_drafts_flag, toast_success) = {
+                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.epoch != epoch {
+                    return;
+                }
+                q.active = None;
+                q.active_abort = None;
+                let (mid, ref_cache, ref_drafts, do_toast) = match &next_action {
+                    PendingActionKind::DeleteMessages { items, .. } => {
+                        for (m, _, _) in items {
+                            if !q.any_remaining_references_delete(m) {
+                                q.pending_deletes.remove(m);
+                            }
+                        }
+                        (String::new(), true, false, false)
+                    }
+                    PendingActionKind::SetMessageFlags {
+                        message_id, flags, ..
+                    } => {
+                        if !q.any_remaining_references_flag(message_id) {
+                            q.pending_flag_overrides.remove(message_id);
+                        }
+                        if outcome.is_ok() {
+                            if let Some((_, was_unread)) = q.pending_deletes.get_mut(message_id) {
+                                *was_unread = !flags.seen;
+                            }
+                            if let Some((_, _, was_unread)) = q.pending_moves.get_mut(message_id) {
+                                *was_unread = !flags.seen;
+                            }
+                        }
+                        (message_id.clone(), false, false, false)
+                    }
+                    PendingActionKind::SetMessagesRead { items, seen, .. } => {
+                        for (m, _, _, _) in items {
+                            if !q.any_remaining_references_flag(m) {
+                                q.pending_flag_overrides.remove(m);
+                            }
+                            if outcome.is_ok() {
+                                if let Some((_, was_unread)) = q.pending_deletes.get_mut(m) {
+                                    *was_unread = !*seen;
+                                }
+                                if let Some((_, _, was_unread)) = q.pending_moves.get_mut(m) {
+                                    *was_unread = !*seen;
+                                }
+                            }
+                        }
+                        (String::new(), false, false, false)
+                    }
+                    PendingActionKind::SetMessagesStarred { items, .. } => {
+                        for (m, _, _, _) in items {
+                            if !q.any_remaining_references_flag(m) {
+                                q.pending_flag_overrides.remove(m);
+                            }
+                        }
+                        (String::new(), false, false, false)
+                    }
+                    PendingActionKind::EmptyTrash {
+                        trash_folder_id, ..
+                    } => {
+                        if !q.any_remaining_references_empty_trash(trash_folder_id) {
+                            q.pending_empty_folder_ids.remove(trash_folder_id);
+                        }
+                        (String::new(), true, false, true)
+                    }
+                    PendingActionKind::MoveMessages { items, .. } => {
+                        for (m, _, _) in items {
+                            if !q.any_remaining_references_move(m) {
+                                q.pending_moves.remove(m);
+                            }
+                        }
+                        (String::new(), true, false, false)
+                    }
+                    PendingActionKind::SaveDraftRemote { .. }
+                    | PendingActionKind::DeleteDraftRemote { .. } => {
+                        (String::new(), false, true, false)
+                    }
+                    PendingActionKind::SendDraft { .. } => (String::new(), true, true, true),
+                };
+                (
+                    q.total_count(),
+                    q.summary(),
+                    mid,
+                    ref_cache,
+                    ref_drafts,
+                    do_toast,
+                )
+            };
+
+            match &outcome {
+                Ok(done_msg) => {
+                    tracing::info!(
+                        "Committed queued action '{}' ({} remaining)",
+                        next_action.label(),
+                        remaining_count
+                    );
+                    let done_msg = done_msg.clone();
+                    let _ = qt_thread.queue(move |mut qobj| {
+                        qobj.as_mut().set_pending_action_count(remaining_count);
+                        qobj.as_mut()
+                            .set_pending_action_summary(QString::from(next_summary.as_str()));
+                        if refresh_cache {
+                            qobj.as_mut().refresh_cache_stats();
+                        }
+                        if refresh_drafts_flag {
+                            qobj.as_mut().refresh_drafts();
+                        }
+                        let acct = qobj.selected_account_id().to_string();
+                        if !acct.is_empty() {
+                            qobj.as_mut().reload_folders(&acct);
+                            if !refresh_cache
+                                && !finished_mid.is_empty()
+                                && qobj.selected_message_id().to_string() == finished_mid
+                            {
+                                qobj.as_mut().load_message_detail(&finished_mid, false);
+                            }
+                        }
+                        if !done_msg.is_empty() {
+                            qobj.as_mut()
+                                .set_status_message(QString::from(done_msg.as_str()));
+                            if toast_success {
+                                qobj.as_mut()
+                                    .toast_message(QString::from(done_msg.as_str()), false);
+                            }
+                        } else if remaining_count == 0 {
+                            qobj.as_mut().set_status_message(QString::from("Ready"));
+                        }
+                    });
+                }
+                Err(e) => {
+                    let err_msg = format!("{} failed: {e}", next_action.label());
+                    tracing::error!("{err_msg}");
+                    let _ = qt_thread.queue(move |mut qobj| {
+                        qobj.as_mut().set_pending_action_count(remaining_count);
+                        qobj.as_mut()
+                            .set_pending_action_summary(QString::from(next_summary.as_str()));
+                        qobj.as_mut()
+                            .set_status_message(QString::from("Action failed"));
+                        qobj.as_mut()
+                            .toast_message(QString::from(err_msg.as_str()), true);
+                        let acct = qobj.selected_account_id().to_string();
+                        if !acct.is_empty() {
+                            qobj.as_mut().reload_folders(&acct);
+                        }
+                    });
+                }
+            }
+        }
+    });
 }

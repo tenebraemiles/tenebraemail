@@ -126,6 +126,33 @@ Kirigami.ApplicationWindow {
     property var autocompleteSuggestions: []
     property string autoSaveStatus: ""
     property bool dirty: false
+    property bool allowCloseWithoutPrompt: false
+
+    function hasDraftContent() {
+        if (dirty || draftId.length > 0) return true
+        if (toField.text.trim().length > 0) return true
+        if (ccField.text.trim().length > 0) return true
+        if (bccField.text.trim().length > 0) return true
+        if (subjectField.text.trim().length > 0) return true
+        if (attachmentsList.length > 0) return true
+        if (richHandler.getPlainText().trim().length > 0) return true
+        return false
+    }
+
+    function forceCloseClean() {
+        dirty = false
+        allowCloseWithoutPrompt = true
+        close()
+    }
+
+    onClosing: function(close) {
+        if (!allowCloseWithoutPrompt && hasDraftContent()) {
+            close.accepted = false
+            closeDraftDialog.open()
+        } else {
+            allowCloseWithoutPrompt = false
+        }
+    }
 
     function openDraft(draft) {
         draftId = draft.id || ""
@@ -157,6 +184,7 @@ Kirigami.ApplicationWindow {
         attachmentsList = draft.attachments || []
         autoSaveStatus = ""
         dirty = false
+        allowCloseWithoutPrompt = false
 
         if (isHtmlMode) {
             bodyArea.textFormat = TextEdit.RichText
@@ -207,7 +235,7 @@ Kirigami.ApplicationWindow {
             dirty = false
             autoSaveStatus = "Draft saved " + Qt.formatTime(new Date(), "hh:mm:ss")
             if (!silent) {
-                composer.showPassiveNotification("Draft saved to encrypted local store", 2500)
+                composer.showPassiveNotification("Draft saved locally & syncing to Drafts folder", 2500)
             }
         }
     }
@@ -381,6 +409,78 @@ Kirigami.ApplicationWindow {
         }
     }
 
+    // Close / Discard Draft Confirmation Dialog (Save Draft / Delete Draft / Cancel)
+    Controls.Dialog {
+        id: closeDraftDialog
+        title: "Save or Delete Draft?"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(480, composer.width - 40)
+
+        contentItem: ColumnLayout {
+            width: closeDraftDialog.availableWidth
+            spacing: Kirigami.Units.smallSpacing
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.largeSpacing
+                Kirigami.Icon {
+                    source: "document-save"
+                    Layout.preferredWidth: 32
+                    Layout.preferredHeight: 32
+                    Layout.alignment: Qt.AlignTop
+                }
+                Controls.Label {
+                    Layout.fillWidth: true
+                    text: "Would you like to save this message to your Drafts folder before closing, delete the draft, or cancel and keep editing?"
+                    wrapMode: Text.Wrap
+                }
+            }
+        }
+
+        footer: Item {
+            implicitWidth: closeDraftBtnRow.implicitWidth + Kirigami.Units.largeSpacing * 2
+            implicitHeight: closeDraftBtnRow.implicitHeight + Kirigami.Units.largeSpacing * 2
+
+            RowLayout {
+                id: closeDraftBtnRow
+                anchors.fill: parent
+                anchors.margins: Kirigami.Units.largeSpacing
+                spacing: Kirigami.Units.smallSpacing
+
+                Controls.Button {
+                    text: "Delete"
+                    icon.name: "edit-delete"
+                    onClicked: {
+                        if (composer.draftId.length > 0) {
+                            controller.deleteDraft(composer.draftId)
+                        }
+                        closeDraftDialog.close()
+                        composer.forceCloseClean()
+                    }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Controls.Button {
+                    text: "Cancel"
+                    icon.name: "dialog-cancel"
+                    onClicked: closeDraftDialog.close()
+                }
+
+                Controls.Button {
+                    text: "Save Draft"
+                    icon.name: "document-save"
+                    highlighted: true
+                    onClicked: {
+                        composer.saveDraftNow(true)
+                        closeDraftDialog.close()
+                        composer.forceCloseClean()
+                    }
+                }
+            }
+        }
+    }
+
     // Missing attachment reminder confirmation
     Controls.Dialog {
         id: attachmentReminderDialog
@@ -511,14 +611,9 @@ Kirigami.ApplicationWindow {
 
                     Controls.ToolButton {
                         icon.name: "edit-delete"
-                        Controls.ToolTip.text: "Discard Draft"
+                        Controls.ToolTip.text: "Discard or Save Draft"
                         Controls.ToolTip.visible: hovered
-                        onClicked: {
-                            if (composer.draftId.length > 0) {
-                                controller.deleteDraft(composer.draftId)
-                            }
-                            composer.close()
-                        }
+                        onClicked: closeDraftDialog.open()
                     }
                 }
             }

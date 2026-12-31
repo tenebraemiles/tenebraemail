@@ -251,6 +251,21 @@ pub async fn fetch_folder_messages(
     max_fetch: usize,
     strict_tls: bool,
 ) -> Result<Vec<ParsedEmail>> {
+    let (msgs, _) =
+        fetch_folder_messages_page(account, token, folder, 0, max_fetch, strict_tls).await?;
+    Ok(msgs)
+}
+
+/// Fetches a paginated slice of messages (`position = offset`, `limit = max_fetch`) sorted
+/// newest-first from a JMAP mailbox, returning `(messages, has_more_older_on_server)`.
+pub async fn fetch_folder_messages_page(
+    account: &AccountConfig,
+    token: &str,
+    folder: &Folder,
+    offset: usize,
+    max_fetch: usize,
+    strict_tls: bool,
+) -> Result<(Vec<ParsedEmail>, bool)> {
     let client = build_http_client(strict_tls)?;
     let session = discover_session(&client, account, token).await?;
 
@@ -261,7 +276,9 @@ pub async fn fetch_folder_messages(
                 "accountId": session.mail_account_id,
                 "filter": { "inMailbox": folder.remote_path },
                 "sort": [{ "property": "receivedAt", "isAscending": false }],
-                "limit": max_fetch
+                "position": offset,
+                "limit": max_fetch,
+                "calculateTotal": true
             }, "q0"],
             ["Email/get", {
                 "accountId": session.mail_account_id,
@@ -288,12 +305,24 @@ pub async fn fetch_folder_messages(
         .await
         .map_err(|e| MailError::Jmap(format!("Invalid JMAP Email/get JSON: {e}")))?;
 
+    let total_opt = resp["methodResponses"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|r| r[1]["total"].as_u64())
+        .map(|t| t as usize);
+
     let list = resp["methodResponses"]
         .as_array()
         .and_then(|arr| arr.get(1))
         .and_then(|r| r[1]["list"].as_array())
         .cloned()
         .unwrap_or_default();
+
+    let fetched_len = list.len();
+    let has_more = match total_opt {
+        Some(total) => offset.saturating_add(fetched_len) < total,
+        None => fetched_len >= max_fetch && max_fetch > 0,
+    };
 
     let mut out = Vec::new();
     for item in list {
@@ -397,7 +426,7 @@ pub async fn fetch_folder_messages(
             attachments: Vec::new(),
         });
     }
-    Ok(out)
+    Ok((out, has_more))
 }
 
 /// Queries JMAP `Identity/get` (`urn:ietf:params:jmap:submission`) to discover all
@@ -847,6 +876,127 @@ pub async fn delete_or_trash_messages(
         }
     }
     Ok(())
+}
+
+/// Moves a batch of JMAP emails into `target_mailbox_id` via `Email/set`.
+pub async fn move_messages(
+    account: &AccountConfig,
+    token: &str,
+    email_ids: &[String],
+    target_mailbox_id: &str,
+    strict_tls: bool,
+) -> Result<()> {
+    if email_ids.is_empty() || target_mailbox_id.is_empty() {
+        return Ok(());
+    }
+    delete_or_trash_messages(account, token, email_ids, Some(target_mailbox_id), strict_tls).await
+}
+
+/// Saves (or replaces) a draft remotely in the JMAP Drafts mailbox with `$draft` & `$seen`
+/// keywords, destroying any superseded `previous_email_id` in the same `Email/set` request.
+/// Returns the newly created JMAP email ID.
+pub async fn save_remote_draft(
+    account: &AccountConfig,
+    token: &str,
+    drafts_mailbox_id: &str,
+    draft: &crate::models::DraftMessage,
+    previous_email_id: Option<&str>,
+    strict_tls: bool,
+) -> Result<String> {
+    let client = build_http_client(strict_tls)?;
+    let session = discover_session(&client, account, token).await?;
+
+    let from_addr = draft
+        .from
+        .as_ref()
+        .filter(|f| !f.address.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| {
+            EmailAddress::new(Some(account.display_name.clone()), account.email.clone())
+        });
+
+    let map_list = |items: &[String]| -> Vec<Value> {
+        items
+            .iter()
+            .filter_map(|s| crate::composer::validate_email_address(s).ok())
+            .map(|a| json!({ "name": a.name, "email": a.address }))
+            .collect()
+    };
+
+    let mut body_values = serde_json::Map::new();
+    let mut text_parts = Vec::new();
+    let mut html_parts = Vec::new();
+
+    let plain_text = if draft.is_html && draft.plain_body.trim().is_empty() {
+        crate::sanitize::html_to_plain_text(&draft.html_body)
+    } else {
+        draft.plain_body.clone()
+    };
+    body_values.insert("text".to_string(), json!({ "value": plain_text }));
+    text_parts.push(json!({ "partId": "text", "type": "text/plain" }));
+
+    if draft.is_html && !draft.html_body.trim().is_empty() {
+        body_values.insert("html".to_string(), json!({ "value": draft.html_body }));
+        html_parts.push(json!({ "partId": "html", "type": "text/html" }));
+    }
+
+    let mut create_obj = json!({
+        "mailboxIds": { drafts_mailbox_id: true },
+        "keywords": { "$draft": true, "$seen": true },
+        "from": [{ "name": from_addr.name, "email": from_addr.address }],
+        "to": map_list(&draft.to),
+        "cc": map_list(&draft.cc),
+        "bcc": map_list(&draft.bcc),
+        "subject": draft.subject,
+        "bodyValues": Value::Object(body_values),
+        "textBody": text_parts,
+    });
+    if !html_parts.is_empty() {
+        create_obj["htmlBody"] = Value::Array(html_parts);
+    }
+
+    let mut set_args = json!({
+        "accountId": session.mail_account_id,
+        "create": { "draft1": create_obj }
+    });
+    if let Some(prev) = previous_email_id.filter(|s| !s.trim().is_empty()) {
+        set_args["destroy"] = json!([prev]);
+    }
+
+    let body = json!({
+        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+        "methodCalls": [
+            ["Email/set", set_args, "sd0"]
+        ]
+    });
+
+    let resp = session
+        .auth
+        .apply(client.post(&session.api_url))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| MailError::Jmap(format!("JMAP save draft failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(MailError::Jmap(format!(
+            "JMAP save draft returned HTTP {}",
+            resp.status()
+        )));
+    }
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| MailError::Jmap(format!("Invalid JMAP save draft JSON: {e}")))?;
+    let created_id = val["methodResponses"][0][1]["created"]["draft1"]["id"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| {
+            MailError::Jmap(format!(
+                "JMAP server did not create draft: {}",
+                val["methodResponses"][0][1]["notCreated"]
+            ))
+        })?;
+    Ok(created_id)
 }
 
 /// Permanently destroys all emails currently inside a JMAP mailbox (e.g. Trash).

@@ -581,6 +581,123 @@ pub fn build_rfc5322_message(
     })
 }
 
+/// Builds RFC 5322 MIME bytes for saving a draft remotely (e.g. IMAP `APPEND (\Draft \Seen)`).
+/// Unlike `build_rfc5322_message`, this allows empty recipients and empty subjects, and stamps
+/// `X-Tenebrae-Draft-Id` so subsequent saves cleanly supersede the previous remote copy.
+pub fn build_rfc5322_draft_bytes(
+    draft: &DraftMessage,
+    account: &AccountConfig,
+) -> Result<Vec<u8>> {
+    let from = draft.from.clone().unwrap_or_else(|| {
+        EmailAddress::new(Some(account.display_name.clone()), account.email.clone())
+    });
+    let from_valid = validate_email_address(&from.format_display()).unwrap_or_else(|_| {
+        EmailAddress::new(Some(account.display_name.clone()), account.email.clone())
+    });
+    let clean_subject = draft.subject.replace(['\r', '\n'], " ");
+
+    let parse_lenient = |list: &[String]| -> Vec<EmailAddress> {
+        list.iter()
+            .flat_map(|s| s.split([',', ';']))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| validate_email_address(s).ok())
+            .collect()
+    };
+    let to_addrs = parse_lenient(&draft.to);
+    let cc_addrs = parse_lenient(&draft.cc);
+    let bcc_addrs = parse_lenient(&draft.bcc);
+
+    let domain = from_valid
+        .address
+        .split('@')
+        .nth(1)
+        .unwrap_or("localhost");
+    let message_id = format!("draft-{}@{}", uuid::Uuid::new_v4(), domain);
+
+    let mut builder = MessageBuilder::new()
+        .from(to_mb_address(&from_valid))
+        .subject(clean_subject.trim())
+        .message_id(message_id)
+        .header(
+            "User-Agent",
+            mail_builder::headers::text::Text::new("TenebraeMail (Rust; KDE Frameworks)"),
+        )
+        .header(
+            "X-Tenebrae-Draft-Id",
+            mail_builder::headers::text::Text::new(draft.id.clone()),
+        );
+
+    if !to_addrs.is_empty() {
+        builder = builder.to(to_addrs.iter().map(to_mb_address).collect::<Vec<_>>());
+    }
+    if !cc_addrs.is_empty() {
+        builder = builder.cc(cc_addrs.iter().map(to_mb_address).collect::<Vec<_>>());
+    }
+    if !bcc_addrs.is_empty() {
+        builder = builder.bcc(bcc_addrs.iter().map(to_mb_address).collect::<Vec<_>>());
+    }
+
+    if let Some(ref rt) = draft.reply_to {
+        if let Ok(rt_valid) = validate_email_address(rt) {
+            builder = builder.reply_to(to_mb_address(&rt_valid));
+        }
+    }
+
+    if let Some(ref irt) = draft.in_reply_to {
+        let clean = irt.trim().trim_matches(['<', '>']);
+        if !clean.is_empty() && !clean.contains('\r') && !clean.contains('\n') {
+            builder = builder.in_reply_to(clean.to_string());
+        }
+    }
+
+    if !draft.references.is_empty() {
+        let clean_refs: Vec<String> = draft
+            .references
+            .iter()
+            .map(|r| r.trim().trim_matches(['<', '>']).to_string())
+            .filter(|r| !r.is_empty() && !r.contains('\r') && !r.contains('\n'))
+            .collect();
+        if !clean_refs.is_empty() {
+            builder = builder.references(clean_refs);
+        }
+    }
+
+    if draft.is_html {
+        let clean_html = sanitize_email_html(&draft.html_body, false, false).html;
+        let plain_fallback = if draft.plain_body.trim().is_empty() {
+            html_to_plain_text(&clean_html)
+        } else {
+            draft.plain_body.clone()
+        };
+        builder = builder.text_body(plain_fallback).html_body(clean_html);
+    } else {
+        builder = builder.text_body(draft.plain_body.clone());
+    }
+
+    for att in &draft.attachments {
+        if let Ok(bytes) = fs::read(&att.path) {
+            if att.is_inline {
+                let cid = att
+                    .content_id
+                    .clone()
+                    .unwrap_or_else(|| format!("{}@tenebraemail", att.id));
+                builder = builder.inline(att.content_type.clone(), cid, bytes);
+            } else {
+                builder = builder.attachment(
+                    att.content_type.clone(),
+                    sanitize_attachment_filename(&att.filename),
+                    bytes,
+                );
+            }
+        }
+    }
+
+    builder
+        .write_to_vec()
+        .map_err(|e| MailError::Mime(format!("Failed to assemble RFC 5322 draft: {e}")))
+}
+
 fn to_mb_address(addr: &EmailAddress) -> MbAddress<'static> {
     match &addr.name {
         Some(n) if !n.is_empty() => {
@@ -787,5 +904,21 @@ mod tests {
         assert!(draft.plain_body.contains("Chucrutes Sig"));
         assert!(draft.cc.iter().all(|c| !c.contains("shop@chucrutes.com")));
         assert!(draft.cc.iter().any(|c| c.contains("friend@example.org")));
+    }
+
+    #[test]
+    fn draft_builder_allows_empty_recipients_and_stamps_draft_id() {
+        let acct = test_account();
+        let mut draft = DraftMessage::default();
+        draft.id = "draft-abc-123".into();
+        draft.account_id = acct.id.clone();
+        draft.subject = "".into();
+        draft.is_html = false;
+        draft.plain_body = "Work in progress note".into();
+
+        let bytes = build_rfc5322_draft_bytes(&draft, &acct).unwrap();
+        let raw = String::from_utf8_lossy(&bytes);
+        assert!(raw.contains("X-Tenebrae-Draft-Id: draft-abc-123"));
+        assert!(raw.contains("Work in progress note"));
     }
 }

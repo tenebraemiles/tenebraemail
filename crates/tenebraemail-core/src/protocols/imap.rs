@@ -282,6 +282,89 @@ pub async fn fetch_folder_messages(
     Ok(msgs)
 }
 
+/// Fetches the next page of older messages (with UID strictly less than `before_uid`) from a
+/// remote IMAP mailbox for infinite-scroll pagination.
+///
+/// Returns `(parsed_messages, has_more_older_on_server)`.
+pub async fn fetch_older_folder_messages(
+    account: &AccountConfig,
+    secret: &str,
+    folder: &Folder,
+    before_uid: u32,
+    max_fetch: usize,
+    strict_tls: bool,
+) -> Result<(Vec<ParsedEmail>, bool)> {
+    if before_uid <= 1 || max_fetch == 0 {
+        return Ok((Vec::new(), false));
+    }
+    let mut session = connect_imap(account, secret, strict_tls).await?;
+    let mailbox = session
+        .select(&folder.remote_path)
+        .await
+        .map_err(|e| MailError::Imap(format!("SELECT '{}' failed: {e}", folder.remote_path)))?;
+    if mailbox.exists == 0 {
+        let _ = session.logout().await;
+        return Ok((Vec::new(), false));
+    }
+
+    let search_query = format!("UID 1:{}", before_uid - 1);
+    let uid_set = session
+        .uid_search(&search_query)
+        .await
+        .map_err(|e| MailError::Imap(format!("UID SEARCH {search_query} failed: {e}")))?;
+
+    let mut older_uids: Vec<u32> = uid_set
+        .into_iter()
+        .filter(|&u| u > 0 && u < before_uid)
+        .collect();
+    older_uids.sort_unstable_by(|a, b| b.cmp(a));
+
+    if older_uids.is_empty() {
+        let _ = session.logout().await;
+        return Ok((Vec::new(), false));
+    }
+
+    let has_more = older_uids.len() > max_fetch;
+    older_uids.truncate(max_fetch);
+
+    let uid_list: String = older_uids
+        .iter()
+        .map(|u| u.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let fetches: Vec<_> = {
+        let stream = session
+            .uid_fetch(&uid_list, "(UID FLAGS BODY.PEEK[])")
+            .await
+            .map_err(|e| MailError::Imap(format!("UID FETCH older batch failed: {e}")))?;
+        stream
+            .try_collect()
+            .await
+            .map_err(|e| MailError::Imap(format!("Reading older UID FETCH stream failed: {e}")))?
+    };
+    let _ = session.logout().await;
+
+    let mut parsed = Vec::with_capacity(fetches.len());
+    for fetch in fetches {
+        let Some(uid) = fetch.uid else { continue };
+        let Some(raw) = fetch.body() else { continue };
+        let flags = map_imap_flags(fetch.flags());
+        if let Ok(email) = parse_raw_email(
+            &account.id,
+            &folder.id,
+            &uid.to_string(),
+            raw,
+            flags,
+            true,
+        ) {
+            parsed.push(email);
+        }
+    }
+
+    Ok((parsed, has_more))
+}
+
 /// Reuses a single TLS IMAP session to list remote folders, query authoritative
 /// `STATUS (MESSAGES UNSEEN UIDNEXT)` across **all** selectable folders (skipping
 /// `SELECT`/`FETCH` for folders with no new UIDs), and fetch new messages for every
@@ -669,6 +752,36 @@ pub async fn empty_folder_and_check_status(
     Ok((removed, updated_counts))
 }
 
+/// Moves a batch of IMAP UIDs from `remote_folder` to `target_remote_folder` in a single TLS
+/// session (preferring RFC 6851 `UID MOVE` with `UID COPY` + `\Deleted` + `EXPUNGE` fallback),
+/// then returns authoritative `(MESSAGES, UNSEEN)` counts for `status_folders`.
+pub async fn move_messages_and_check_status(
+    account: &AccountConfig,
+    secret: &str,
+    remote_folder: &str,
+    remote_uids: &[String],
+    target_remote_folder: &str,
+    status_folders: &[String],
+    strict_tls: bool,
+) -> Result<Vec<(String, u32, u32)>> {
+    if remote_uids.is_empty()
+        || target_remote_folder.is_empty()
+        || target_remote_folder == remote_folder
+    {
+        return Ok(Vec::new());
+    }
+    delete_or_trash_messages_and_check_status(
+        account,
+        secret,
+        remote_folder,
+        remote_uids,
+        Some(target_remote_folder),
+        status_folders,
+        strict_tls,
+    )
+    .await
+}
+
 /// Appends an outgoing RFC 5322 message to a remote IMAP folder (e.g. Sent or Drafts).
 pub async fn append_message(
     account: &AccountConfig,
@@ -685,6 +798,131 @@ pub async fn append_message(
         .map_err(|e| MailError::Imap(format!("APPEND to '{remote_folder}' failed: {e}")))?;
     let _ = session.logout().await;
     Ok(())
+}
+
+/// Appends a draft message with `(\Draft \Seen)` to the remote IMAP Drafts folder, replaces any
+/// previous remote copy matching `previous_uid` or `X-Tenebrae-Draft-Id: <draft_id>`, and returns
+/// `(new_remote_uid, updated_drafts_counts)`.
+pub async fn save_remote_draft(
+    account: &AccountConfig,
+    secret: &str,
+    drafts_folder: &str,
+    draft_id: &str,
+    raw_rfc5322: &[u8],
+    previous_uid: Option<&str>,
+    strict_tls: bool,
+) -> Result<(Option<String>, Vec<(String, u32, u32)>)> {
+    let mut session = connect_imap(account, secret, strict_tls).await?;
+
+    // Collect any prior remote draft UIDs before appending so we replace cleanly without duplicates.
+    let mut old_uids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    if let Some(prev) = previous_uid.and_then(|s| s.trim().parse::<u32>().ok()) {
+        if prev > 0 {
+            old_uids.insert(prev);
+        }
+    }
+    if session.select(drafts_folder).await.is_ok() {
+        let search_q = format!("HEADER X-Tenebrae-Draft-Id \"{draft_id}\"");
+        if let Ok(found) = session.uid_search(&search_q).await {
+            old_uids.extend(found);
+        }
+    }
+
+    session
+        .append(drafts_folder, Some("(\\Draft \\Seen)"), None, raw_rfc5322)
+        .await
+        .map_err(|e| MailError::Imap(format!("APPEND draft to '{drafts_folder}' failed: {e}")))?;
+
+    let mut new_uid: Option<u32> = None;
+    let mut updated_counts = Vec::new();
+    if session.select(drafts_folder).await.is_ok() {
+        let search_q = format!("HEADER X-Tenebrae-Draft-Id \"{draft_id}\"");
+        if let Ok(found) = session.uid_search(&search_q).await {
+            new_uid = found.iter().copied().max();
+        }
+        // Delete any superseded previous draft UIDs (keeping only the newest appended copy).
+        let to_remove: Vec<String> = old_uids
+            .into_iter()
+            .filter(|u| Some(*u) != new_uid)
+            .map(|u| u.to_string())
+            .collect();
+        if !to_remove.is_empty() {
+            let uid_set = to_remove.join(",");
+            let marked_deleted = {
+                if let Ok(stream) = session.uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)").await {
+                    let _: std::result::Result<Vec<_>, _> = stream.try_collect().await;
+                    true
+                } else {
+                    false
+                }
+            };
+            if marked_deleted {
+                let _ = expunge_uid_on_session(&mut session, &uid_set).await;
+            }
+        }
+        updated_counts = collect_status_counts_on_session(
+            &mut session,
+            drafts_folder,
+            &[drafts_folder.to_string()],
+        )
+        .await;
+    }
+
+    let _ = session.logout().await;
+    Ok((new_uid.map(|u| u.to_string()), updated_counts))
+}
+
+/// Removes a remote draft from the IMAP Drafts folder by `remote_uid` and/or `X-Tenebrae-Draft-Id`.
+pub async fn delete_remote_draft(
+    account: &AccountConfig,
+    secret: &str,
+    drafts_folder: &str,
+    draft_id: &str,
+    remote_uid: Option<&str>,
+    strict_tls: bool,
+) -> Result<Vec<(String, u32, u32)>> {
+    let mut session = connect_imap(account, secret, strict_tls).await?;
+    session
+        .select(drafts_folder)
+        .await
+        .map_err(|e| MailError::Imap(format!("SELECT '{drafts_folder}' failed: {e}")))?;
+
+    let mut targets: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    if let Some(u) = remote_uid.and_then(|s| s.trim().parse::<u32>().ok()) {
+        if u > 0 {
+            targets.insert(u);
+        }
+    }
+    let search_q = format!("HEADER X-Tenebrae-Draft-Id \"{draft_id}\"");
+    if let Ok(found) = session.uid_search(&search_q).await {
+        targets.extend(found);
+    }
+
+    if !targets.is_empty() {
+        let uid_set: String = targets
+            .into_iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let stream = session
+            .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
+            .await
+            .map_err(|e| MailError::Imap(format!("UID STORE \\Deleted draft failed: {e}")))?;
+        let _: Vec<_> = stream
+            .try_collect()
+            .await
+            .map_err(|e| MailError::Imap(format!("Reading UID STORE response failed: {e}")))?;
+        expunge_uid_on_session(&mut session, &uid_set).await?;
+    }
+
+    let updated_counts = collect_status_counts_on_session(
+        &mut session,
+        drafts_folder,
+        &[drafts_folder.to_string()],
+    )
+    .await;
+    let _ = session.logout().await;
+    Ok(updated_counts)
 }
 
 fn map_imap_flags<'a>(iter: impl Iterator<Item = Flag<'a>>) -> MessageFlags {

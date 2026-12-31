@@ -42,10 +42,12 @@
   - **Account Picker on New Message**: When multiple accounts are configured, clicking **New Message** lets you pick which account to compose from
   - **Sender Aliases / Identities**: Automatically discovers aliases and wildcard catch-all domains (`*@domain`) on Fastmail / JMAP accounts (both JMAP and IMAP setups, including custom domains) via `Identity/get`, lets you add/manage custom aliases manually on any account in **Edit Account**, choose or compose from any alias/wildcard domain in the composer's `From:` selector, and automatically selects the matching alias when replying
 
-- **Immediate Action Queue, Multi-Select & Safeguards**
+- **Immediate Action Queue, Undo Grace Period, Multi-Select & Drag-and-Drop**
+  - **Configurable Undo Banner (`0–30s`, default `5s`)**: Fading bottom undo banner with live countdown bar (`Ctrl+Z`) that holds **Delete**, **Move**, **Mark as Spam**, **Empty Trash**, **Send Mail**, and flag changes locally in cache before committing to the server. Undoing restores deleted/moved messages straight from cache — or cancels a delayed Send and reopens the Composer with your draft intact. Closing the app executes all pending/staged actions immediately while asking you to wait until they complete
+  - **Drag-and-Drop & Context Actions**: Drag single or multi-selected messages directly onto any folder in the sidebar, or use the right-click **Move to…** folder submenu and **Mark as Spam / Not Spam** actions
+  - **Infinite Scroll Autoloading**: Automatically loads older messages from the local cache and remote IMAP/JMAP server as you scroll near the bottom of the message list while preserving your scroll position
   - **Multi-Message Selection**: Select multiple emails using **`Ctrl+Click`** (toggle individual messages), **`Shift+Click`** / **`Shift+Up/Down`** (contiguous range), **`Ctrl+A`** (select all), and **`Esc`** (clear selection), with a dedicated bulk-actions bar, right-click context menu, and keyboard shortcuts (`Delete`, `Ctrl+M`, `Ctrl+Shift+S`) across all layouts
-  - **Sequential FIFO Action Queue**: Deletions, Read/Unread changes, Star/Unstar toggles, and **Empty Trash** execute immediately against the remote server in order with instant optimistic UI feedback and a live sidebar progress indicator
-  - **Exit Warning**: If you try to close or quit TenebraeMail while server actions are still executing, a warning dialog lets you **Wait & Exit When Done**, **Keep Open**, or **Discard Queue & Exit** (cancelling and clearing unfinished actions)
+  - **Sequential FIFO Action Queue & Exit Safeguard**: Server actions commit sequentially with instant optimistic UI feedback and a live sidebar progress indicator; attempting to exit while actions are pending immediately flushes any remaining undo timers and waits cleanly for completion (with **Keep Open** / **Discard Queue & Exit** overrides)
   - **Empty Trash Confirmation**: Dedicated Trash folder action bar, sidebar Trash button, and right-click context menu — all guarded by a confirmation dialog before permanently removing messages from the server and local cache
 
 - **Workspace Layouts, Navigation & Themes**
@@ -61,7 +63,7 @@
 - **Mail Composer**
   - Rich HTML & Plain Text mode toggle (sends `multipart/alternative` messages)
   - Full formatting toolbar (`QTextDocument` / `QTextCursor`): Undo/Redo, Font Family & Size, Bold, Italic, Underline, Strikethrough, Inline Code, Text & Highlight Color, Alignment, Bullet/Numbered Lists, Blockquote, Links, Horizontal Rule, Clear Formatting
-  - Account & alias `From:` selector, To, toggleable CC/BCC/Reply-To, live contact autocomplete, file attachments (picker & drag-and-drop), inline CID images, missing-attachment reminder, priority, read receipts, per-account signatures, Reply / Reply All / Forward threading, and draft auto-save (`Ctrl+S` save, `Ctrl+Enter` send)
+  - Account & alias `From:` selector, To, toggleable CC/BCC/Reply-To, live contact autocomplete, file attachments (picker & drag-and-drop), inline CID images, missing-attachment reminder, priority, read receipts, per-account signatures, Reply / Reply All / Forward threading, **Save / Delete / Cancel** close & discard confirmation, remote Drafts folder syncing (IMAP & JMAP), delayed Undo Send, and draft auto-save (`Ctrl+S` save, `Ctrl+Enter` send)
 
 - **Local Encrypted Cache**
   - Local SQLite cache encrypted with **XChaCha20-Poly1305** and OS keyring integration (**KDE KWallet / Secret Service** on Linux, **Windows Credential Manager** on Windows) or an optional master password

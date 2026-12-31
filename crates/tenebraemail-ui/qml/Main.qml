@@ -174,6 +174,8 @@ Kirigami.ApplicationWindow {
 
     function quitCompletely() {
         if (mailController.pendingActionCount > 0) {
+            mailController.flushStagedUndoActionsNow()
+            root.exitWhenQueueDrains = true
             root.showAndFocusMainWindow()
             pendingActionsExitDialog.open()
             return
@@ -332,6 +334,8 @@ Kirigami.ApplicationWindow {
         }
         if (mailController.pendingActionCount > 0 && !root.explicitQuit) {
             close.accepted = false
+            mailController.flushStagedUndoActionsNow()
+            root.exitWhenQueueDrains = true
             pendingActionsExitDialog.open()
         }
     }
@@ -526,7 +530,7 @@ Kirigami.ApplicationWindow {
         }
 
         onMessageSentOk: function(_msgId) {
-            composerWindow.close()
+            composerWindow.forceCloseClean()
         }
 
         onAutodiscoverResult: function(providerJson) {
@@ -544,6 +548,70 @@ Kirigami.ApplicationWindow {
         onWebAuthCompleted: function(success, tokenBundleJson, message) {
             accountDialog.onWebAuthFinished(success, tokenBundleJson, message)
         }
+    }
+
+    // Drag-and-drop message moving state (works identically on Wayland, X11, and Windows)
+    property bool dragMessagesActive: false
+    property var draggedMessageIds: []
+    property real dragCursorX: 0
+    property real dragCursorY: 0
+    property string dropHoverFolderId: ""
+    property string dropHoverFolderName: ""
+
+    function hitTestSidebarFolder(globalX, globalY) {
+        if (!sidebarDrawer.drawerOpen) return null
+        var repeaters = [sysFoldersRepeater, customFoldersRepeater]
+        for (var r = 0; r < repeaters.length; r++) {
+            var rep = repeaters[r]
+            if (!rep) continue
+            for (var i = 0; i < rep.count; i++) {
+                var item = rep.itemAt(i)
+                if (!item || !item.visible || !item.modelData || !item.modelData.selectable) continue
+                if (item.modelData.id === mailController.selectedFolderId) continue
+                var localPt = item.mapFromItem(null, globalX, globalY)
+                if (localPt.x >= 0 && localPt.y >= 0 && localPt.x <= item.width && localPt.y <= item.height) {
+                    return item.modelData
+                }
+            }
+        }
+        return null
+    }
+
+    function beginMessageDrag(ids, gx, gy) {
+        if (!ids || ids.length === 0) return
+        draggedMessageIds = ids.slice()
+        dragCursorX = gx
+        dragCursorY = gy
+        dragMessagesActive = true
+        updateMessageDrag(gx, gy)
+    }
+
+    function updateMessageDrag(gx, gy) {
+        if (!dragMessagesActive) return
+        dragCursorX = gx
+        dragCursorY = gy
+        var hit = hitTestSidebarFolder(gx, gy)
+        dropHoverFolderId = hit ? hit.id : ""
+        dropHoverFolderName = hit ? hit.name : ""
+    }
+
+    function finishMessageDrag(gx, gy) {
+        if (!dragMessagesActive) return
+        var hit = hitTestSidebarFolder(gx, gy)
+        var ids = draggedMessageIds.slice()
+        cancelMessageDrag()
+        if (hit && ids.length > 0) {
+            var pane = activeMessageListPane()
+            if (pane) pane.clearMultiSelection()
+            mailController.moveMessagesJson(JSON.stringify(ids), hit.id)
+        }
+    }
+
+    function cancelMessageDrag() {
+        dragMessagesActive = false
+        draggedMessageIds = []
+        dropHoverFolderId = ""
+        dropHoverFolderName = ""
     }
 
     Component.onCompleted: {
@@ -589,6 +657,13 @@ Kirigami.ApplicationWindow {
 
     function formatShortcutHint(seq) {
         return (seq && seq.length > 0) ? (" (" + seq + ")") : ""
+    }
+
+    // Undo last staged mail action (delete, move, spam, empty trash, delayed send)
+    Shortcut {
+        sequence: "Ctrl+Z"
+        enabled: mailController.undoBannerVisible && root.shortcutsActive() && !root.isTextInputFocused()
+        onActivated: mailController.undoLastAction()
     }
 
     // Customizable Keyboard Shortcuts (Settings -> Shortcuts)
@@ -1048,18 +1123,29 @@ Kirigami.ApplicationWindow {
 
                     // Primary System Folders (Inbox, Starred, Important, Drafts, Sent, All Mail/Archive, Spam, Trash)
                     Repeater {
+                        id: sysFoldersRepeater
                         model: root.systemFoldersList
                         delegate: Controls.ItemDelegate {
                             id: sysFolderItem
                             required property var modelData
+                            readonly property bool isDropTarget: root.dragMessagesActive && root.dropHoverFolderId === modelData.id
                             Layout.fillWidth: true
-                            highlighted: modelData.id === mailController.selectedFolderId
+                            highlighted: modelData.id === mailController.selectedFolderId || isDropTarget
                             Controls.ToolTip.text: modelData.full_path || modelData.name
-                            Controls.ToolTip.visible: hovered
+                            Controls.ToolTip.visible: hovered && !root.dragMessagesActive
                             Controls.ToolTip.delay: 600
                             onClicked: {
                                 root.compactShowingReader = false
                                 mailController.selectFolder(modelData.id)
+                            }
+
+                            Rectangle {
+                                anchors.fill: parent
+                                visible: sysFolderItem.isDropTarget
+                                color: "transparent"
+                                border.color: Kirigami.Theme.highlightColor
+                                border.width: 2
+                                radius: 4
                             }
 
                             TapHandler {
@@ -1140,19 +1226,22 @@ Kirigami.ApplicationWindow {
                     }
 
                     Repeater {
+                        id: customFoldersRepeater
                         model: root.customFoldersList
                         delegate: Controls.ItemDelegate {
+                            id: customFolderItem
                             required property var modelData
                             property bool isHidden: root.isFolderHiddenByCollapse(modelData)
                             property bool isExpanded: !root.isFolderCollapsed(modelData.full_path)
+                            readonly property bool isDropTarget: root.dragMessagesActive && root.dropHoverFolderId === modelData.id
 
                             visible: !isHidden
                             Layout.fillWidth: true
                             Layout.preferredHeight: isHidden ? 0 : implicitHeight
                             leftPadding: Kirigami.Units.smallSpacing + (modelData.depth * 16)
-                            highlighted: modelData.selectable && modelData.id === mailController.selectedFolderId
+                            highlighted: (modelData.selectable && modelData.id === mailController.selectedFolderId) || isDropTarget
                             Controls.ToolTip.text: (modelData.full_path || modelData.name).replace(/\//g, " / ")
-                            Controls.ToolTip.visible: hovered
+                            Controls.ToolTip.visible: hovered && !root.dragMessagesActive
                             Controls.ToolTip.delay: 500
                             onClicked: {
                                 if (!modelData.selectable) {
@@ -1161,6 +1250,15 @@ Kirigami.ApplicationWindow {
                                     root.compactShowingReader = false
                                     mailController.selectFolder(modelData.id)
                                 }
+                            }
+
+                            Rectangle {
+                                anchors.fill: parent
+                                visible: customFolderItem.isDropTarget
+                                color: "transparent"
+                                border.color: Kirigami.Theme.highlightColor
+                                border.width: 2
+                                radius: 4
                             }
 
                             contentItem: RowLayout {
@@ -1441,6 +1539,7 @@ Kirigami.ApplicationWindow {
                 Controls.SplitView.maximumHeight: 960
                 controller: mailController
                 messages: root.messagesList
+                folders: root.foldersList
                 appearanceCfg: root.appearanceCfg
                 activeTheme: root.activeTheme
                 sidebarOpen: sidebarDrawer.drawerOpen
@@ -1451,6 +1550,10 @@ Kirigami.ApplicationWindow {
                 colDateWidth: root.savedTableDateWidth
                 colSizeWidth: root.savedTableSizeWidth
                 onEmptyTrashRequested: root.requestEmptyTrash(mailController.selectedAccountId)
+                onMessageDragStarted: function(ids, gx, gy) { root.beginMessageDrag(ids, gx, gy) }
+                onMessageDragMoved: function(gx, gy) { root.updateMessageDrag(gx, gy) }
+                onMessageDragFinished: function(gx, gy) { root.finishMessageDrag(gx, gy) }
+                onMessageDragCancelled: root.cancelMessageDrag()
                 onColumnWidthsChanged: function(correspW, dateW, sizeW) {
                     root.savedTableCorrespWidth = correspW
                     root.savedTableDateWidth = dateW
@@ -1501,6 +1604,7 @@ Kirigami.ApplicationWindow {
                 visible: !root.compactShowingReader
                 controller: mailController
                 messages: root.messagesList
+                folders: root.foldersList
                 appearanceCfg: root.appearanceCfg
                 activeTheme: root.activeTheme
                 sidebarOpen: sidebarDrawer.drawerOpen
@@ -1511,6 +1615,10 @@ Kirigami.ApplicationWindow {
                 colDateWidth: root.savedTableDateWidth
                 colSizeWidth: root.savedTableSizeWidth
                 onEmptyTrashRequested: root.requestEmptyTrash(mailController.selectedAccountId)
+                onMessageDragStarted: function(ids, gx, gy) { root.beginMessageDrag(ids, gx, gy) }
+                onMessageDragMoved: function(gx, gy) { root.updateMessageDrag(gx, gy) }
+                onMessageDragFinished: function(gx, gy) { root.finishMessageDrag(gx, gy) }
+                onMessageDragCancelled: root.cancelMessageDrag()
                 onColumnWidthsChanged: function(correspW, dateW, sizeW) {
                     root.savedTableCorrespWidth = correspW
                     root.savedTableDateWidth = dateW
@@ -1703,8 +1811,8 @@ Kirigami.ApplicationWindow {
                         font.bold: true
                         text: mailController.pendingActionCount > 0
                               ? (mailController.pendingActionCount === 1
-                                 ? "1 mail action is still being committed to the server."
-                                 : (mailController.pendingActionCount + " mail actions are still being committed to the server."))
+                                 ? "Finishing 1 pending mail operation — please wait…"
+                                 : ("Finishing " + mailController.pendingActionCount + " pending mail operations — please wait…"))
                               : "All pending mail actions have finished!"
                     }
 
@@ -1722,7 +1830,7 @@ Kirigami.ApplicationWindow {
                         wrapMode: Text.Wrap
                         opacity: 0.78
                         text: root.exitWhenQueueDrains
-                              ? "Waiting for remaining actions to finish — TenebraeMail will exit automatically once done."
+                              ? "Executing all queued operations (including any pending sends, moves, or deletions) — TenebraeMail will close automatically once done."
                               : "If you exit now, unfinished actions in the queue will be cleared and will not be applied on the server."
                     }
 
@@ -1787,6 +1895,177 @@ Kirigami.ApplicationWindow {
                         pendingActionsExitDialog.close()
                         root.forceQuitNow()
                     }
+                }
+            }
+        }
+    }
+
+    // Fading Undo Grace-Period Banner (bottom-center overlay)
+    Rectangle {
+        id: undoBanner
+        parent: Controls.Overlay.overlay
+        z: 9998
+        anchors.horizontalCenter: parent ? parent.horizontalCenter : undefined
+        anchors.bottom: parent ? parent.bottom : undefined
+        anchors.bottomMargin: 24
+        width: Math.min(Math.max(360, undoBannerRow.implicitWidth + 32), root.width - 40)
+        height: undoBannerRow.implicitHeight + 22
+        radius: 8
+        color: Kirigami.Theme.alternateBackgroundColor
+        border.color: Kirigami.Theme.highlightColor
+        border.width: 1
+        clip: true
+
+        property int remainingMs: 0
+        property int totalMs: 5000
+        property string lastBannerText: ""
+
+        opacity: mailController.undoBannerVisible ? 0.98 : 0.0
+        visible: opacity > 0.01
+
+        Behavior on opacity {
+            NumberAnimation {
+                duration: 280
+                easing.type: Easing.InOutQuad
+            }
+        }
+
+        Connections {
+            target: mailController
+            function onUndoBannerTokenChanged() {
+                if (mailController.undoBannerVisible && mailController.undoBannerToken > 0) {
+                    undoBanner.lastBannerText = mailController.undoBannerText
+                    undoBanner.totalMs = Math.max(1000, mailController.undoBannerDurationMs)
+                    undoBanner.remainingMs = undoBanner.totalMs
+                    undoCountdownTimer.restart()
+                }
+            }
+            function onUndoBannerVisibleChanged() {
+                if (mailController.undoBannerVisible) {
+                    undoBanner.lastBannerText = mailController.undoBannerText
+                    undoBanner.totalMs = Math.max(1000, mailController.undoBannerDurationMs)
+                    undoBanner.remainingMs = undoBanner.totalMs
+                    undoCountdownTimer.restart()
+                } else {
+                    undoCountdownTimer.stop()
+                }
+            }
+        }
+
+        Timer {
+            id: undoCountdownTimer
+            interval: 50
+            repeat: true
+            running: false
+            onTriggered: {
+                if (undoBanner.remainingMs > 50) {
+                    undoBanner.remainingMs -= 50
+                } else {
+                    undoBanner.remainingMs = 0
+                    stop()
+                }
+            }
+        }
+
+        RowLayout {
+            id: undoBannerRow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: 14
+            anchors.rightMargin: 10
+            spacing: Kirigami.Units.smallSpacing
+
+            Kirigami.Icon {
+                source: "edit-undo"
+                Layout.preferredWidth: 18
+                Layout.preferredHeight: 18
+            }
+
+            Controls.Label {
+                Layout.fillWidth: true
+                text: mailController.undoBannerVisible
+                      ? mailController.undoBannerText
+                      : undoBanner.lastBannerText
+                font.bold: true
+                elide: Text.ElideRight
+            }
+
+            Controls.Label {
+                text: Math.max(1, Math.ceil(undoBanner.remainingMs / 1000)) + "s"
+                font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
+                opacity: 0.72
+            }
+
+            Controls.Button {
+                text: "Undo"
+                icon.name: "edit-undo"
+                highlighted: true
+                enabled: mailController.undoBannerVisible
+                onClicked: mailController.undoLastAction()
+            }
+
+            Controls.ToolButton {
+                icon.name: "dialog-close"
+                implicitWidth: 26
+                implicitHeight: 26
+                enabled: mailController.undoBannerVisible
+                Controls.ToolTip.text: "Dismiss & execute now"
+                Controls.ToolTip.visible: hovered
+                onClicked: mailController.flushStagedUndoActionsNow()
+            }
+        }
+
+        // Smooth shrinking countdown progress bar along bottom edge
+        Rectangle {
+            anchors.left: parent.left
+            anchors.bottom: parent.bottom
+            height: 3
+            width: undoBanner.totalMs > 0
+                   ? parent.width * Math.max(0, Math.min(1, undoBanner.remainingMs / undoBanner.totalMs))
+                   : 0
+            color: Kirigami.Theme.highlightColor
+        }
+    }
+
+    // Floating drag pill following the cursor when dragging messages onto a folder
+    Rectangle {
+        parent: Controls.Overlay.overlay
+        visible: root.dragMessagesActive
+        z: 9999
+        x: Math.min(root.width - width - 8, Math.max(8, root.dragCursorX + 14))
+        y: Math.min(root.height - height - 8, Math.max(8, root.dragCursorY + 14))
+        width: dragPillRow.implicitWidth + 20
+        height: dragPillRow.implicitHeight + 12
+        radius: 6
+        color: root.dropHoverFolderId.length > 0
+               ? Kirigami.Theme.highlightColor
+               : Kirigami.Theme.alternateBackgroundColor
+        border.color: Kirigami.Theme.highlightColor
+        border.width: 1
+        opacity: 0.96
+
+        RowLayout {
+            id: dragPillRow
+            anchors.centerIn: parent
+            spacing: 6
+            Kirigami.Icon {
+                source: root.dropHoverFolderId.length > 0 ? "mail-folder-inbox" : "mail-message"
+                Layout.preferredWidth: 16
+                Layout.preferredHeight: 16
+            }
+            Controls.Label {
+                color: root.dropHoverFolderId.length > 0
+                       ? Kirigami.Theme.highlightedTextColor
+                       : Kirigami.Theme.textColor
+                font.bold: true
+                font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
+                text: {
+                    var n = root.draggedMessageIds.length
+                    var what = n === 1 ? "1 message" : (n + " messages")
+                    return root.dropHoverFolderName.length > 0
+                           ? ("Move " + what + " → " + root.dropHoverFolderName)
+                           : ("Dragging " + what + "…")
                 }
             }
         }

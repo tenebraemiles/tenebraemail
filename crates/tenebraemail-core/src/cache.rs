@@ -6,7 +6,7 @@ use crate::models::{
     MessageEnvelope, MessageFlags,
 };
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -29,6 +29,9 @@ pub struct CachedBodyPayload {
 pub struct EncryptedCache {
     db_path: PathBuf,
     conn: Mutex<Connection>,
+    /// Dedicated SQLite WAL read-only connection so UI queries (`list_folders`, `list_messages`,
+    /// `get_message`, etc.) run concurrently without ever blocking behind background sync writes.
+    read_conn: Mutex<Connection>,
     cipher: VaultCipher,
     max_bytes: Mutex<u64>,
 }
@@ -47,15 +50,26 @@ impl EncryptedCache {
 
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA secure_delete = ON;
              PRAGMA auto_vacuum = INCREMENTAL;",
         )?;
 
+        let read_conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        read_conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA query_only = ON;",
+        )?;
+
         let cache = Self {
             db_path,
             conn: Mutex::new(conn),
+            read_conn: Mutex::new(read_conn),
             cipher,
             max_bytes: Mutex::new(CacheConfig::clamp_max_size_mb(max_size_mb) * 1024 * 1024),
         };
@@ -194,6 +208,12 @@ impl EncryptedCache {
             .map_err(|_| MailError::Cache("Cache database mutex poisoned".into()))
     }
 
+    fn lock_read_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.read_conn
+            .lock()
+            .map_err(|_| MailError::Cache("Cache reader database mutex poisoned".into()))
+    }
+
     /// Updates the user-configured maximum cache size (in MiB) and immediately enforces it.
     pub fn set_max_size_mb(&self, max_size_mb: u64) -> Result<CacheStats> {
         let clamped = CacheConfig::clamp_max_size_mb(max_size_mb);
@@ -245,31 +265,69 @@ impl EncryptedCache {
     }
 
     /// Upserts authoritative remote folders (IMAP/JMAP) and removes stale placeholder folders
-    /// for `account_id` that no longer exist on the server.
+    /// for `account_id` that no longer exist on the server in a single SQLite transaction.
     pub fn sync_remote_folder_list(&self, account_id: &str, remote_folders: &[Folder]) -> Result<()> {
         if remote_folders.is_empty() {
             return Ok(());
         }
+        // Pre-encrypt folder metadata outside the write lock.
+        let now = Utc::now().timestamp();
+        let mut prepared = Vec::with_capacity(remote_folders.len());
+        let mut remote_ids = std::collections::HashSet::with_capacity(remote_folders.len());
         for folder in remote_folders {
-            self.upsert_folder(folder)?;
+            let aad = format!("v1:{}:folder:{}", folder.account_id, folder.id);
+            let enc = self
+                .cipher
+                .encrypt(&serde_json::to_vec(folder)?, aad.as_bytes())?;
+            let role_str = serde_json::to_string(&folder.role)?;
+            remote_ids.insert(folder.id.as_str());
+            prepared.push((folder, role_str, enc));
         }
-        let remote_ids: std::collections::HashSet<&str> =
-            remote_folders.iter().map(|f| f.id.as_str()).collect();
-        let existing = self.list_folders(account_id)?;
-        let conn = self.lock_conn()?;
-        for f in existing {
-            if !remote_ids.contains(f.id.as_str()) {
-                let _ = conn.execute(
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO folders (id, account_id, role, unread_count, total_count, uid_validity, enc_meta, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                    role = excluded.role,
+                    uid_validity = COALESCE(excluded.uid_validity, folders.uid_validity),
+                    enc_meta = excluded.enc_meta,
+                    updated_at = excluded.updated_at",
+            )?;
+            for (folder, role_str, enc) in &prepared {
+                stmt.execute(params![
+                    folder.id,
+                    folder.account_id,
+                    role_str,
+                    folder.unread_count,
+                    folder.total_count,
+                    folder.uid_validity,
+                    enc,
+                    now
+                ])?;
+            }
+        }
+        let existing_ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM folders WHERE account_id = ?1")?;
+            let rows = stmt.query_map(params![account_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for fid in existing_ids {
+            if !remote_ids.contains(fid.as_str()) {
+                let _ = tx.execute(
                     "DELETE FROM folders WHERE id = ?1 AND account_id = ?2",
-                    params![f.id, account_id],
+                    params![fid, account_id],
                 );
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
     pub fn list_folders(&self, account_id: &str) -> Result<Vec<Folder>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, enc_meta, unread_count, total_count FROM folders WHERE account_id = ?1",
         )?;
@@ -463,6 +521,257 @@ impl EncryptedCache {
         Ok(())
     }
 
+    /// Batch-upserts synced messages, attachments, and contacts in ONE SQLite transaction
+    /// (pre-encrypting all payloads outside the write lock) and enforces the cache size limit
+    /// once at the end. Eliminates write-lock churn during background mail sync.
+    pub fn upsert_messages_batch(
+        &self,
+        items: &[crate::mime::ParsedEmail],
+        cache_attachment_blobs: bool,
+        max_single_attachment_bytes: u64,
+    ) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let now_dt = Utc::now();
+        let now = now_dt.timestamp();
+
+        struct EncAtt {
+            id: String,
+            size_bytes: i64,
+            enc_size_bytes: i64,
+            is_inline: i32,
+            content_id: Option<String>,
+            enc_meta: Vec<u8>,
+            enc_data: Option<Vec<u8>>,
+        }
+        struct EncMsg<'a> {
+            env: &'a MessageEnvelope,
+            msg_id_hash: Option<String>,
+            enc_env: Vec<u8>,
+            enc_body: Option<Vec<u8>>,
+            has_body: bool,
+            msg_enc_size: i64,
+            atts: Vec<EncAtt>,
+        }
+
+        // Pre-encrypt everything BEFORE acquiring the write lock.
+        let mut prepared = Vec::with_capacity(items.len());
+        let mut unique_contacts: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+
+        for item in items {
+            let envelope = &item.envelope;
+            let env_aad = format!("v1:{}:env:{}", envelope.account_id, envelope.id);
+            let enc_env = self
+                .cipher
+                .encrypt(&serde_json::to_vec(envelope)?, env_aad.as_bytes())?;
+            let body_aad = format!("v1:{}:body:{}", envelope.account_id, envelope.id);
+            let enc_body = Some(
+                self.cipher
+                    .encrypt(&serde_json::to_vec(&item.body)?, body_aad.as_bytes())?,
+            );
+            let msg_enc_size = (enc_env.len() + enc_body.as_ref().map_or(0, Vec::len)) as i64;
+            let msg_id_hash = envelope
+                .message_id_header
+                .as_deref()
+                .map(|h| self.cipher.blind_index("msgid", h));
+
+            let mut atts = Vec::with_capacity(item.attachments.len());
+            for att in &item.attachments {
+                let meta_aad = format!("v1:{}:attmeta:{}", envelope.account_id, att.meta.id);
+                let mut meta_copy = att.meta.clone();
+                let store_blob = cache_attachment_blobs
+                    && (att.data.len() as u64) <= max_single_attachment_bytes;
+                meta_copy.is_cached = store_blob;
+                let enc_meta = self
+                    .cipher
+                    .encrypt(&serde_json::to_vec(&meta_copy)?, meta_aad.as_bytes())?;
+                let enc_data = if store_blob {
+                    let data_aad = format!("v1:{}:attdata:{}", envelope.account_id, att.meta.id);
+                    Some(self.cipher.encrypt(&att.data, data_aad.as_bytes())?)
+                } else {
+                    None
+                };
+                let att_enc_size =
+                    (enc_meta.len() + enc_data.as_ref().map_or(0, Vec::len)) as i64;
+                atts.push(EncAtt {
+                    id: att.meta.id.clone(),
+                    size_bytes: att.meta.size_bytes as i64,
+                    enc_size_bytes: att_enc_size,
+                    is_inline: att.meta.is_inline as i32,
+                    content_id: att.meta.content_id.clone(),
+                    enc_meta,
+                    enc_data,
+                });
+            }
+
+            for addr in envelope.from.iter().chain(envelope.to.iter()) {
+                let clean = addr.address.trim().to_ascii_lowercase();
+                if !clean.is_empty() && clean.contains('@') {
+                    let entry = unique_contacts.entry(clean).or_insert(None);
+                    if entry.is_none() {
+                        *entry = addr
+                            .name
+                            .as_deref()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                    }
+                }
+            }
+
+            prepared.push(EncMsg {
+                env: envelope,
+                msg_id_hash,
+                enc_env,
+                enc_body,
+                has_body: true,
+                msg_enc_size,
+                atts,
+            });
+        }
+
+        let mut touched_folders: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+
+        {
+            let mut conn = self.lock_conn()?;
+            let tx = conn.transaction()?;
+
+            {
+                let mut msg_stmt = tx.prepare(
+                    "INSERT INTO messages (
+                        id, account_id, folder_id, remote_uid, message_id_hash, date_ts,
+                        flags, has_attachments, has_body_cached, is_pinned,
+                        raw_size_bytes, enc_size_bytes, cached_at, last_accessed_at,
+                        enc_envelope, enc_body
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                    ON CONFLICT(id) DO UPDATE SET
+                        folder_id = excluded.folder_id,
+                        flags = excluded.flags,
+                        has_attachments = excluded.has_attachments,
+                        has_body_cached = CASE WHEN excluded.enc_body IS NOT NULL THEN 1 ELSE messages.has_body_cached END,
+                        enc_envelope = excluded.enc_envelope,
+                        enc_body = COALESCE(excluded.enc_body, messages.enc_body),
+                        enc_size_bytes = CASE
+                            WHEN excluded.enc_body IS NOT NULL THEN excluded.enc_size_bytes
+                            ELSE length(excluded.enc_envelope) + COALESCE(length(messages.enc_body), 0)
+                        END,
+                        last_accessed_at = excluded.last_accessed_at",
+                )?;
+                let mut att_stmt = tx.prepare(
+                    "INSERT INTO attachments (
+                        id, message_id, account_id, size_bytes, enc_size_bytes,
+                        is_inline, content_id, cached_at, last_accessed_at,
+                        enc_meta, enc_data
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    ON CONFLICT(id) DO UPDATE SET
+                        enc_meta = excluded.enc_meta,
+                        enc_data = COALESCE(excluded.enc_data, attachments.enc_data),
+                        enc_size_bytes = excluded.enc_size_bytes,
+                        last_accessed_at = excluded.last_accessed_at",
+                )?;
+
+                for p in &prepared {
+                    msg_stmt.execute(params![
+                        p.env.id,
+                        p.env.account_id,
+                        p.env.folder_id,
+                        p.env.remote_uid,
+                        p.msg_id_hash,
+                        p.env.date.timestamp(),
+                        p.env.flags.to_bitmask(),
+                        p.env.has_attachments as i32,
+                        p.has_body as i32,
+                        p.env.is_pinned as i32,
+                        p.env.size_bytes as i64,
+                        p.msg_enc_size,
+                        now,
+                        now,
+                        p.enc_env,
+                        p.enc_body,
+                    ])?;
+                    for att in &p.atts {
+                        att_stmt.execute(params![
+                            att.id,
+                            p.env.id,
+                            p.env.account_id,
+                            att.size_bytes,
+                            att.enc_size_bytes,
+                            att.is_inline,
+                            att.content_id,
+                            now,
+                            now,
+                            att.enc_meta,
+                            att.enc_data,
+                        ])?;
+                    }
+                    touched_folders.insert(p.env.folder_id.clone());
+                }
+            }
+
+            for fid in &touched_folders {
+                recompute_folder_counts_tx(&tx, fid)?;
+            }
+
+            // Record unique contacts in the same transaction.
+            for (clean_email, name_opt) in unique_contacts {
+                let hash = self.cipher.blind_index("contact", &clean_email);
+                let existing: Option<(String, u32, Vec<u8>)> = tx
+                    .query_row(
+                        "SELECT id, use_count, enc_contact FROM contacts WHERE email_hash = ?1",
+                        params![hash],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let contact = match existing {
+                    Some((id, count, enc)) => {
+                        let aad = format!("v1:global:contact:{id}");
+                        if let Ok(pt) = self.cipher.decrypt(&enc, aad.as_bytes()) {
+                            if let Ok(mut c) = serde_json::from_slice::<Contact>(&pt) {
+                                if c.name.is_none() {
+                                    c.name = name_opt;
+                                }
+                                c.use_count = count.saturating_add(1);
+                                c.last_used_at = now_dt;
+                                c
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+                    None => Contact {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        name: name_opt,
+                        email: clean_email,
+                        use_count: 1,
+                        last_used_at: now_dt,
+                    },
+                };
+                let aad = format!("v1:global:contact:{}", contact.id);
+                let enc = self
+                    .cipher
+                    .encrypt(&serde_json::to_vec(&contact)?, aad.as_bytes())?;
+                tx.execute(
+                    "INSERT INTO contacts (id, email_hash, use_count, last_used_at, enc_contact)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(email_hash) DO UPDATE SET
+                        use_count = excluded.use_count,
+                        last_used_at = excluded.last_used_at,
+                        enc_contact = excluded.enc_contact",
+                    params![contact.id, hash, contact.use_count, now, enc],
+                )?;
+            }
+
+            tx.commit()?;
+        }
+
+        self.enforce_size_limit()?;
+        Ok(prepared.len())
+    }
+
     pub fn list_messages(
         &self,
         account_id: &str,
@@ -470,7 +779,7 @@ impl EncryptedCache {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<MessageEnvelope>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, flags, has_body_cached, is_pinned, enc_envelope
              FROM messages
@@ -509,69 +818,75 @@ impl EncryptedCache {
         message_id: &str,
     ) -> Result<Option<(MessageEnvelope, Option<CachedBodyPayload>, Vec<AttachmentMeta>)>> {
         let now = Utc::now().timestamp();
-        let conn = self.lock_conn()?;
+        let (env, body, attachments) = {
+            let conn = self.lock_read_conn()?;
 
-        let row: Option<(String, u32, i32, i32, Vec<u8>, Option<Vec<u8>>)> = conn
-            .query_row(
-                "SELECT account_id, flags, has_body_cached, is_pinned, enc_envelope, enc_body
-                 FROM messages WHERE id = ?1",
-                params![message_id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
-            )
-            .optional()?;
+            let row: Option<(String, u32, i32, i32, Vec<u8>, Option<Vec<u8>>)> = conn
+                .query_row(
+                    "SELECT account_id, flags, has_body_cached, is_pinned, enc_envelope, enc_body
+                     FROM messages WHERE id = ?1",
+                    params![message_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
 
-        let Some((account_id, flags_bits, has_body, is_pinned, enc_env, enc_body)) = row else {
-            return Ok(None);
-        };
+            let Some((account_id, flags_bits, has_body, is_pinned, enc_env, enc_body)) = row else {
+                return Ok(None);
+            };
 
-        let _ = conn.execute(
-            "UPDATE messages SET last_accessed_at = ?1 WHERE id = ?2",
-            params![now, message_id],
-        );
+            let env_aad = format!("v1:{account_id}:env:{message_id}");
+            let mut env: MessageEnvelope =
+                serde_json::from_slice(&self.cipher.decrypt(&enc_env, env_aad.as_bytes())?)?;
+            env.flags = MessageFlags::from_bitmask(flags_bits);
+            env.has_body_cached = has_body != 0;
+            env.is_pinned = is_pinned != 0;
 
-        let env_aad = format!("v1:{account_id}:env:{message_id}");
-        let mut env: MessageEnvelope =
-            serde_json::from_slice(&self.cipher.decrypt(&enc_env, env_aad.as_bytes())?)?;
-        env.flags = MessageFlags::from_bitmask(flags_bits);
-        env.has_body_cached = has_body != 0;
-        env.is_pinned = is_pinned != 0;
+            let body = match enc_body {
+                Some(blob) => {
+                    let body_aad = format!("v1:{account_id}:body:{message_id}");
+                    let pt = self.cipher.decrypt(&blob, body_aad.as_bytes())?;
+                    Some(serde_json::from_slice(&pt)?)
+                }
+                None => None,
+            };
 
-        let body = match enc_body {
-            Some(blob) => {
-                let body_aad = format!("v1:{account_id}:body:{message_id}");
-                let pt = self.cipher.decrypt(&blob, body_aad.as_bytes())?;
-                Some(serde_json::from_slice(&pt)?)
+            let mut att_stmt = conn.prepare(
+                "SELECT id, enc_meta, enc_data IS NOT NULL FROM attachments WHERE message_id = ?1",
+            )?;
+            let att_rows = att_stmt.query_map(params![message_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, i32>(2)? != 0,
+                ))
+            })?;
+            let mut attachments = Vec::new();
+            for ar in att_rows {
+                let (att_id, enc_meta, is_cached) = ar?;
+                let meta_aad = format!("v1:{account_id}:attmeta:{att_id}");
+                let mut meta: AttachmentMeta =
+                    serde_json::from_slice(&self.cipher.decrypt(&enc_meta, meta_aad.as_bytes())?)?;
+                meta.is_cached = is_cached;
+                attachments.push(meta);
             }
-            None => None,
+            (env, body, attachments)
         };
 
-        let mut att_stmt = conn.prepare(
-            "SELECT id, enc_meta, enc_data IS NOT NULL FROM attachments WHERE message_id = ?1",
-        )?;
-        let att_rows = att_stmt.query_map(params![message_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, i32>(2)? != 0,
-            ))
-        })?;
-        let mut attachments = Vec::new();
-        for ar in att_rows {
-            let (att_id, enc_meta, is_cached) = ar?;
-            let meta_aad = format!("v1:{account_id}:attmeta:{att_id}");
-            let mut meta: AttachmentMeta =
-                serde_json::from_slice(&self.cipher.decrypt(&enc_meta, meta_aad.as_bytes())?)?;
-            meta.is_cached = is_cached;
-            attachments.push(meta);
+        // Best-effort LRU timestamp update: never block reading if a background sync is writing.
+        if let Ok(wconn) = self.conn.try_lock() {
+            let _ = wconn.execute(
+                "UPDATE messages SET last_accessed_at = ?1 WHERE id = ?2",
+                params![now, message_id],
+            );
         }
 
         Ok(Some((env, body, attachments)))
@@ -579,7 +894,7 @@ impl EncryptedCache {
 
     /// Decrypts only the envelope (skipping body and attachment blobs) for fast UI lookups.
     pub fn get_message_envelope(&self, message_id: &str) -> Result<Option<MessageEnvelope>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let row: Option<(String, u32, i32, i32, Vec<u8>)> = conn
             .query_row(
                 "SELECT account_id, flags, has_body_cached, is_pinned, enc_envelope
@@ -609,7 +924,7 @@ impl EncryptedCache {
         if message_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, account_id, folder_id, remote_uid, flags FROM messages WHERE id = ?1",
         )?;
@@ -636,24 +951,29 @@ impl EncryptedCache {
     /// Decrypts and returns a cached attachment's binary bytes.
     pub fn get_attachment_data(&self, attachment_id: &str) -> Result<Option<(AttachmentMeta, Vec<u8>)>> {
         let now = Utc::now().timestamp();
-        let conn = self.lock_conn()?;
-        let row: Option<(String, Vec<u8>, Option<Vec<u8>>)> = conn
-            .query_row(
-                "SELECT account_id, enc_meta, enc_data FROM attachments WHERE id = ?1",
-                params![attachment_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((account_id, enc_meta, enc_data)) = row else {
-            return Ok(None);
+        let (account_id, enc_meta, blob) = {
+            let conn = self.lock_read_conn()?;
+            let row: Option<(String, Vec<u8>, Option<Vec<u8>>)> = conn
+                .query_row(
+                    "SELECT account_id, enc_meta, enc_data FROM attachments WHERE id = ?1",
+                    params![attachment_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((account_id, enc_meta, enc_data)) = row else {
+                return Ok(None);
+            };
+            let Some(blob) = enc_data else {
+                return Ok(None);
+            };
+            (account_id, enc_meta, blob)
         };
-        let Some(blob) = enc_data else {
-            return Ok(None);
-        };
-        let _ = conn.execute(
-            "UPDATE attachments SET last_accessed_at = ?1 WHERE id = ?2",
-            params![now, attachment_id],
-        );
+        if let Ok(wconn) = self.conn.try_lock() {
+            let _ = wconn.execute(
+                "UPDATE attachments SET last_accessed_at = ?1 WHERE id = ?2",
+                params![now, attachment_id],
+            );
+        }
         let meta_aad = format!("v1:{account_id}:attmeta:{attachment_id}");
         let data_aad = format!("v1:{account_id}:attdata:{attachment_id}");
         let meta: AttachmentMeta =
@@ -675,6 +995,26 @@ impl EncryptedCache {
             "UPDATE folders SET total_count = ?1, unread_count = ?2 WHERE id = ?3",
             params![total_count, unread_count, folder_id],
         )?;
+        Ok(())
+    }
+
+    /// Applies authoritative server `(total_count, unread_count)` updates across many folders
+    /// in a single SQLite transaction.
+    pub fn set_folder_counts_batch(&self, counts: &[(String, u32, u32)]) -> Result<()> {
+        if counts.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE folders SET total_count = ?1, unread_count = ?2 WHERE id = ?3",
+            )?;
+            for (folder_id, total_count, unread_count) in counts {
+                stmt.execute(params![total_count, unread_count, folder_id])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -962,7 +1302,7 @@ impl EncryptedCache {
 
     /// Lists all `remote_uid` values currently cached in `folder_id`.
     pub fn list_folder_remote_uids(&self, folder_id: &str) -> Result<Vec<String>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn.prepare("SELECT remote_uid FROM messages WHERE folder_id = ?1")?;
         let rows = stmt.query_map(params![folder_id], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -1012,7 +1352,7 @@ impl EncryptedCache {
             return Ok(Vec::new());
         }
 
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut sql = String::from(
             "SELECT id, account_id, flags, has_body_cached, is_pinned, enc_envelope, enc_body
              FROM messages ",
@@ -1144,7 +1484,7 @@ impl EncryptedCache {
     }
 
     pub fn list_drafts(&self, account_id: Option<&str>) -> Result<Vec<DraftMessage>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut drafts = Vec::new();
         if let Some(acct) = account_id {
             let mut stmt = conn.prepare(
@@ -1188,6 +1528,23 @@ impl EncryptedCache {
         let conn = self.lock_conn()?;
         conn.execute("DELETE FROM drafts WHERE id = ?1", params![draft_id])?;
         Ok(())
+    }
+
+    pub fn get_draft(&self, draft_id: &str) -> Result<Option<DraftMessage>> {
+        let conn = self.lock_read_conn()?;
+        let row: Option<(String, Vec<u8>)> = conn
+            .query_row(
+                "SELECT account_id, enc_draft FROM drafts WHERE id = ?1",
+                params![draft_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((acct, enc)) = row else {
+            return Ok(None);
+        };
+        let aad = format!("v1:{acct}:draft:{draft_id}");
+        let pt = self.cipher.decrypt(&enc, aad.as_bytes())?;
+        Ok(Some(serde_json::from_slice(&pt)?))
     }
 
     // --- Contacts autocomplete (encrypted) ---
@@ -1254,7 +1611,7 @@ impl EncryptedCache {
 
     pub fn search_contacts(&self, prefix: &str, limit: usize) -> Result<Vec<Contact>> {
         let needle = prefix.trim().to_ascii_lowercase();
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, enc_contact FROM contacts ORDER BY use_count DESC, last_used_at DESC LIMIT 500",
         )?;
@@ -1289,7 +1646,7 @@ impl EncryptedCache {
 
     pub fn is_pop3_uidl_seen(&self, account_id: &str, uidl: &str) -> Result<bool> {
         let hash = self.cipher.blind_index("pop3uidl", uidl);
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let found: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM pop3_seen_uids WHERE account_id = ?1 AND uidl_hash = ?2",
@@ -1312,7 +1669,7 @@ impl EncryptedCache {
 
     /// Returns the highest numeric IMAP UID cached in a folder (for incremental sync).
     pub fn highest_numeric_uid(&self, account_id: &str, folder_id: &str) -> Result<u32> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT remote_uid FROM messages WHERE account_id = ?1 AND folder_id = ?2",
         )?;
@@ -1326,6 +1683,38 @@ impl EncryptedCache {
             }
         }
         Ok(max_uid)
+    }
+
+    /// Returns the lowest numeric IMAP UID cached in a folder (for loading older pages on scroll).
+    pub fn lowest_numeric_uid(&self, account_id: &str, folder_id: &str) -> Result<Option<u32>> {
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT remote_uid FROM messages WHERE account_id = ?1 AND folder_id = ?2",
+        )?;
+        let rows = stmt.query_map(params![account_id, folder_id], |r| r.get::<_, String>(0))?;
+        let mut min_uid: Option<u32> = None;
+        for r in rows {
+            if let Ok(uid) = r?.parse::<u32>() {
+                if uid > 0 {
+                    min_uid = Some(match min_uid {
+                        Some(cur) => cur.min(uid),
+                        None => uid,
+                    });
+                }
+            }
+        }
+        Ok(min_uid)
+    }
+
+    /// Returns how many messages are currently cached locally in `folder_id`.
+    pub fn count_folder_messages(&self, account_id: &str, folder_id: &str) -> Result<u32> {
+        let conn = self.lock_read_conn()?;
+        let count: u32 = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_id = ?2",
+            params![account_id, folder_id],
+            |r| r.get(0),
+        )?;
+        Ok(count)
     }
 
     // --- Size Limit & LRU Eviction Engine ---
@@ -1462,7 +1851,7 @@ impl EncryptedCache {
     }
 
     pub fn stats(&self) -> Result<CacheStats> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let used_bytes = query_total_encrypted_bytes(&conn)?;
         let message_count: u64 =
             conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
@@ -2046,5 +2435,51 @@ mod tests {
             .unwrap();
         assert_eq!(after_read.total_count, 497);
         assert_eq!(after_read.unread_count, 117);
+    }
+
+    #[test]
+    fn wal_reader_reads_concurrently_while_writer_holds_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cipher = VaultCipher::generate_random();
+        let cache = EncryptedCache::open(tmp.path(), cipher, 64).unwrap();
+        cache.ensure_default_folders("acct1").unwrap();
+
+        let batch: Vec<crate::mime::ParsedEmail> = (0..10)
+            .map(|i| crate::mime::ParsedEmail {
+                envelope: sample_envelope(&format!("b-{i}"), &format!("Batch {i}"), i * 5),
+                body: CachedBodyPayload {
+                    text_body: Some(format!("Body text {i}")),
+                    raw_html_body: None,
+                },
+                attachments: Vec::new(),
+            })
+            .collect();
+        assert_eq!(
+            cache.upsert_messages_batch(&batch, true, 1024 * 1024).unwrap(),
+            10
+        );
+
+        // Hold the exclusive writer mutex (simulating an in-progress background sync write)
+        // and verify UI read operations still succeed without deadlocking or blocking!
+        let _writer_guard = cache.conn.lock().unwrap();
+        let folders = cache.list_folders("acct1").unwrap();
+        assert!(!folders.is_empty());
+        let msgs = cache.list_messages("acct1", "acct1:INBOX", 50, 0).unwrap();
+        assert_eq!(msgs.len(), 10);
+        let detail = cache.get_message("b-0").unwrap();
+        assert!(detail.is_some());
+        drop(_writer_guard);
+
+        // Verify lowest_numeric_uid and count_folder_messages for scroll pagination.
+        assert_eq!(cache.count_folder_messages("acct1", "acct1:INBOX").unwrap(), 10);
+        let mut uid_env1 = sample_envelope("u-500", "Older", -100);
+        uid_env1.remote_uid = "500".into();
+        let mut uid_env2 = sample_envelope("u-120", "Oldest", -200);
+        uid_env2.remote_uid = "120".into();
+        cache.upsert_message(&uid_env1, None, &[], false, 1024).unwrap();
+        cache.upsert_message(&uid_env2, None, &[], false, 1024).unwrap();
+        assert_eq!(cache.lowest_numeric_uid("acct1", "acct1:INBOX").unwrap(), Some(120));
+        assert_eq!(cache.highest_numeric_uid("acct1", "acct1:INBOX").unwrap(), 500);
+        assert_eq!(cache.count_folder_messages("acct1", "acct1:INBOX").unwrap(), 12);
     }
 }

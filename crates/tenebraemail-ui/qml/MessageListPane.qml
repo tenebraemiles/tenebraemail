@@ -7,6 +7,7 @@ Rectangle {
     id: pane
     required property var controller
     required property var messages
+    property var folders: []
     property var appearanceCfg: ({ message_density: "comfortable", show_avatars: true, show_snippets: true })
     property var activeTheme: null
     property bool sidebarOpen: true
@@ -18,6 +19,23 @@ Rectangle {
     signal toggleSidebarRequested()
     signal emptyTrashRequested()
     signal columnWidthsChanged(int correspWidth, int dateWidth, int sizeWidth)
+    signal messageDragStarted(var messageIds, real globalX, real globalY)
+    signal messageDragMoved(real globalX, real globalY)
+    signal messageDragFinished(real globalX, real globalY)
+    signal messageDragCancelled()
+
+    readonly property var movableFolders: {
+        var out = []
+        var curFld = controller ? controller.selectedFolderId : ""
+        if (!folders) return out
+        for (var i = 0; i < folders.length; i++) {
+            var f = folders[i]
+            if (f && f.selectable && f.id !== curFld) {
+                out.push(f)
+            }
+        }
+        return out
+    }
 
     property string activeFilter: "all" // all, unread, starred, attachments
     property string sortKey: "date"     // date, subject, correspondents, size, attachments, starred, read
@@ -27,6 +45,8 @@ Rectangle {
     property var selectedIds: []
     property int selectionAnchorIndex: -1
     property int selectionCursorIndex: -1
+    property real preservedContentY: 0
+    property bool resetScrollPending: false
     readonly property int selectedCount: selectedIds.length > 0 ? selectedIds.length : (controller.selectedMessageId.length > 0 ? 1 : 0)
     readonly property bool isMultiSelected: selectedIds.length > 1
 
@@ -36,11 +56,15 @@ Rectangle {
             pane.selectedIds = []
             pane.selectionAnchorIndex = -1
             pane.selectionCursorIndex = -1
+            pane.preservedContentY = 0
+            pane.resetScrollPending = true
         }
         function onSelectedAccountIdChanged() {
             pane.selectedIds = []
             pane.selectionAnchorIndex = -1
             pane.selectionCursorIndex = -1
+            pane.preservedContentY = 0
+            pane.resetScrollPending = true
         }
     }
 
@@ -388,6 +412,7 @@ Rectangle {
         var nextIdx = curIdx < 0 ? (delta > 0 ? 0 : list.length - 1) : (curIdx + delta)
         nextIdx = Math.max(0, Math.min(list.length - 1, nextIdx))
         listView.positionViewAtIndex(nextIdx, ListView.Contain)
+        pane.preservedContentY = Math.max(0, listView.contentY)
 
         if (extendSelection) {
             var anchor = (selectionAnchorIndex >= 0 && selectionAnchorIndex < list.length)
@@ -1059,18 +1084,74 @@ Rectangle {
             spacing: 0
             boundsBehavior: Flickable.StopAtBounds
             model: pane.filteredMessages
+            property bool restoringScroll: false
             Controls.ScrollBar.vertical: Controls.ScrollBar {
                 id: listScrollBar
                 policy: Controls.ScrollBar.AsNeeded
             }
 
-            function clampScroll() {
+            function restoreOrClampScroll() {
+                restoringScroll = true
+                var targetY = pane.resetScrollPending ? 0 : pane.preservedContentY
+                pane.resetScrollPending = false
                 var maxY = Math.max(0, contentHeight - height)
-                if (contentY > maxY) contentY = maxY
-                if (contentY < 0) contentY = 0
+                contentY = Math.max(0, Math.min(targetY, maxY))
+                pane.preservedContentY = contentY
+                restoringScroll = false
+                maybeAutoloadMore()
             }
-            onCountChanged: Qt.callLater(clampScroll)
-            onContentHeightChanged: Qt.callLater(clampScroll)
+
+            function maybeAutoloadMore() {
+                if (!controller || !controller.hasMoreMessages || controller.isLoadingMore) return
+                if (searchField.text.trim().length > 0) return
+                if (count === 0) return
+                var threshold = Math.max(260, pane.currentRowHeight * 6)
+                var remainingPx = contentHeight - (contentY + height)
+                if (contentHeight > height) {
+                    if (remainingPx <= threshold) {
+                        controller.loadMoreMessages()
+                    }
+                } else if (pane.activeFilter === "all" && atYEnd) {
+                    controller.loadMoreMessages()
+                }
+            }
+
+            onContentYChanged: {
+                if (!restoringScroll && (moving || listScrollBar.pressed || contentY > 0)) {
+                    pane.preservedContentY = Math.max(0, contentY)
+                }
+                if (!restoringScroll) {
+                    maybeAutoloadMore()
+                }
+            }
+            onAtYEndChanged: {
+                if (atYEnd && !restoringScroll) {
+                    maybeAutoloadMore()
+                }
+            }
+            onModelChanged: Qt.callLater(restoreOrClampScroll)
+            onCountChanged: Qt.callLater(restoreOrClampScroll)
+            onContentHeightChanged: Qt.callLater(restoreOrClampScroll)
+
+            footer: Item {
+                width: listView.width
+                height: controller.isLoadingMore ? 44 : 0
+                visible: controller.isLoadingMore
+                RowLayout {
+                    anchors.centerIn: parent
+                    spacing: Kirigami.Units.smallSpacing
+                    Controls.BusyIndicator {
+                        running: controller.isLoadingMore
+                        implicitWidth: 20
+                        implicitHeight: 20
+                    }
+                    Controls.Label {
+                        text: "Loading older messages…"
+                        font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
+                        opacity: 0.78
+                    }
+                }
+            }
 
             Kirigami.PlaceholderMessage {
                 anchors.centerIn: parent
@@ -1121,11 +1202,67 @@ Rectangle {
                     implicitWidth: rowDelegate.width
                     implicitHeight: pane.currentRowHeight
 
-                    // Modifier-aware row click (Ctrl toggle, Shift range, Right-click context menu)
+                    // Modifier-aware row click + drag-to-folder support
                     MouseArea {
+                        id: rowMouseArea
                         anchors.fill: parent
                         acceptedButtons: Qt.LeftButton | Qt.RightButton
+                        property real pressX: 0
+                        property real pressY: 0
+                        property bool draggingMessages: false
+                        property bool suppressClick: false
+                        preventStealing: draggingMessages
+
+                        onPressed: function(mouse) {
+                            suppressClick = false
+                            draggingMessages = false
+                            if (mouse.button === Qt.LeftButton) {
+                                pressX = mouse.x
+                                pressY = mouse.y
+                            }
+                        }
+
+                        onPositionChanged: function(mouse) {
+                            if (!(mouse.buttons & Qt.LeftButton)) return
+                            if (!draggingMessages) {
+                                var dx = mouse.x - pressX
+                                var dy = mouse.y - pressY
+                                if ((dx * dx + dy * dy) >= 100) {
+                                    draggingMessages = true
+                                    var dragIds = pane.isMessageSelected(rowDelegate.modelData.id)
+                                        ? pane.effectiveSelectedIds()
+                                        : [rowDelegate.modelData.id]
+                                    var pt = rowMouseArea.mapToItem(null, mouse.x, mouse.y)
+                                    pane.messageDragStarted(dragIds, pt.x, pt.y)
+                                }
+                            } else {
+                                var ptMove = rowMouseArea.mapToItem(null, mouse.x, mouse.y)
+                                pane.messageDragMoved(ptMove.x, ptMove.y)
+                            }
+                        }
+
+                        onReleased: function(mouse) {
+                            if (draggingMessages) {
+                                var ptEnd = rowMouseArea.mapToItem(null, mouse.x, mouse.y)
+                                draggingMessages = false
+                                suppressClick = true
+                                pane.messageDragFinished(ptEnd.x, ptEnd.y)
+                            }
+                        }
+
+                        onCanceled: {
+                            if (draggingMessages) {
+                                draggingMessages = false
+                                suppressClick = true
+                                pane.messageDragCancelled()
+                            }
+                        }
+
                         onClicked: function(mouse) {
+                            if (suppressClick) {
+                                suppressClick = false
+                                return
+                            }
                             if (mouse.button === Qt.RightButton) {
                                 if (!pane.isMessageSelected(rowDelegate.modelData.id)) {
                                     pane.selectedIds = [rowDelegate.modelData.id]
@@ -1482,6 +1619,50 @@ Rectangle {
             text: "Clear Selection"
             icon.name: "dialog-cancel"
             onTriggered: pane.clearMultiSelection()
+        }
+
+        Controls.MenuSeparator {}
+
+        Controls.Menu {
+            id: moveToMenu
+            title: pane.isMultiSelected
+                   ? ("Move " + pane.selectedIds.length + " Messages to")
+                   : "Move to"
+            icon.name: "mail-folder-inbox"
+            enabled: pane.movableFolders.length > 0
+
+            Instantiator {
+                model: pane.movableFolders
+                delegate: Controls.MenuItem {
+                    required property var modelData
+                    text: (modelData.depth > 0 ? "  ".repeat(modelData.depth) + "↳ " : "") + modelData.name
+                    onTriggered: {
+                        var ids = pane.effectiveSelectedIds()
+                        if (ids.length === 0) return
+                        pane.selectedIds = []
+                        pane.selectionAnchorIndex = -1
+                        pane.selectionCursorIndex = -1
+                        controller.moveMessagesJson(JSON.stringify(ids), modelData.id)
+                    }
+                }
+                onObjectAdded: function(index, object) { moveToMenu.insertItem(index, object) }
+                onObjectRemoved: function(index, object) { moveToMenu.removeItem(object) }
+            }
+        }
+
+        Controls.MenuItem {
+            text: pane.currentFolderRole === "junk"
+                  ? (pane.isMultiSelected ? ("Not Spam — Move " + pane.selectedIds.length + " to Inbox") : "Not Spam (Move to Inbox)")
+                  : (pane.isMultiSelected ? ("Mark " + pane.selectedIds.length + " Messages as Spam") : "Mark as Spam")
+            icon.name: pane.currentFolderRole === "junk" ? "mail-folder-inbox" : "mail-mark-junk"
+            onTriggered: {
+                var ids = pane.effectiveSelectedIds()
+                if (ids.length === 0) return
+                pane.selectedIds = []
+                pane.selectionAnchorIndex = -1
+                pane.selectionCursorIndex = -1
+                controller.markMessagesSpamJson(JSON.stringify(ids))
+            }
         }
 
         Controls.MenuSeparator {}

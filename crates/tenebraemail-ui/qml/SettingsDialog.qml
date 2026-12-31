@@ -142,10 +142,14 @@ Controls.Dialog {
     property bool draftRunInBackground: false
     property int draftBgSyncMins: 5
     property bool draftNotificationsEnabled: true
+    property int draftUndoDelaySecs: 5
 
     onAppearanceCfgChanged: {
         if (appearanceCfg) {
             draftNotificationsEnabled = appearanceCfg.notifications_enabled !== false
+            if (appearanceCfg.undo_delay_secs !== undefined && appearanceCfg.undo_delay_secs !== null) {
+                draftUndoDelaySecs = Math.max(0, Math.min(30, Number(appearanceCfg.undo_delay_secs)))
+            }
         }
     }
 
@@ -164,6 +168,9 @@ Controls.Dialog {
         draftRunInBackground = !!appearanceCfg.run_in_background
         draftBgSyncMins = appearanceCfg.background_sync_interval_mins || 5
         draftNotificationsEnabled = appearanceCfg.notifications_enabled !== false
+        draftUndoDelaySecs = (appearanceCfg.undo_delay_secs !== undefined && appearanceCfg.undo_delay_secs !== null)
+                             ? Math.max(0, Math.min(30, Number(appearanceCfg.undo_delay_secs)))
+                             : 5
 
         cacheSizeSpin.value = controller.cacheMaxMb
         if (controller.cacheMaxMb >= 1024 && controller.cacheMaxMb % 1024 === 0) {
@@ -204,7 +211,8 @@ Controls.Dialog {
             reader_background: draftReaderBg,
             run_in_background: draftRunInBackground,
             background_sync_interval_mins: draftBgSyncMins,
-            notifications_enabled: draftNotificationsEnabled
+            notifications_enabled: draftNotificationsEnabled,
+            undo_delay_secs: Math.max(0, Math.min(30, draftUndoDelaySecs))
         }))
     }
 
@@ -511,6 +519,49 @@ Controls.Dialog {
 
                     Controls.Label {
                         text: "Automatic mail checking uses each account's configured check interval (configurable under the Accounts tab or Edit Account)."
+                        font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
+                        opacity: 0.7
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
+
+                    Kirigami.Separator { Layout.fillWidth: true }
+
+                    // Undo Action Delay Section
+                    Kirigami.Heading {
+                        text: "Undo Grace Period"
+                        level: 4
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Kirigami.Units.smallSpacing
+
+                        Controls.Label {
+                            text: "Undo banner timeout:"
+                            font.bold: true
+                        }
+                        Controls.SpinBox {
+                            id: undoDelaySpin
+                            from: 0
+                            to: 30
+                            value: settingsDlg.draftUndoDelaySecs
+                            editable: true
+                            onValueModified: {
+                                settingsDlg.draftUndoDelaySecs = value
+                                settingsDlg.applyAppearanceNow()
+                            }
+                        }
+                        Controls.Label {
+                            text: undoDelaySpin.value === 0
+                                  ? "seconds (Disabled — actions execute immediately)"
+                                  : "seconds (0 = off, max 30)"
+                            opacity: 0.78
+                        }
+                    }
+
+                    Controls.Label {
+                        text: "Holds delete, move, spam, empty trash, and outgoing email actions in local cache for this duration so you can undo them before they are sent to the server. Closing the app executes all pending actions immediately."
                         font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
                         opacity: 0.7
                         wrapMode: Text.Wrap
