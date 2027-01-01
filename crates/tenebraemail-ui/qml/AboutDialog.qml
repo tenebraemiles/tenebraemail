@@ -61,7 +61,7 @@ Controls.Dialog {
                         Controls.Label {
                             id: verLabel
                             anchors.centerIn: parent
-                            text: "v" + (controller.appVersion || "0.4.3")
+                            text: "v" + (controller.appVersion || "0.4.4")
                             color: Kirigami.Theme.highlightedTextColor
                             font.bold: true
                             font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
@@ -115,7 +115,7 @@ Controls.Dialog {
 
                         Controls.Label {
                             Kirigami.FormData.label: "Version:"
-                            text: controller.appVersion || "0.4.3"
+                            text: controller.appVersion || "0.4.4"
                             font.bold: true
                         }
                         Controls.Label {
@@ -161,9 +161,7 @@ Controls.Dialog {
                         Kirigami.FormData.label: "Interface:"
                         text: (typeof tenebraeKf6Enabled !== "undefined" && tenebraeKf6Enabled)
                               ? "Qt 6 + KDE Frameworks 6 (Kirigami, KCoreAddons, KI18n, KIconThemes, KNotifications, KStatusNotifierItem, Breeze Icons) via KDAB CXX-Qt"
-                              : ((typeof tenebraeKirigamiNative !== "undefined" && tenebraeKirigamiNative)
-                                 ? "Qt 6 + Kirigami 6 via KDAB CXX-Qt"
-                                 : "Qt 6 (Quick Controls 2 / Fusion) via KDAB CXX-Qt")
+                              : "Qt 6 + Kirigami 6 via KDAB CXX-Qt"
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
                     }

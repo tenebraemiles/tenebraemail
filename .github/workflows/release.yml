@@ -224,63 +224,18 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install Qt 6 (MSVC 2022 x64)
-        id: install-qt
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: "6.8.3"
-          arch: "win64_msvc2022_64"
-          modules: "qtshadertools qtwebchannel qtpositioning qtwebengine"
-          install-deps: "nosudo"
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
-      - name: Build TenebraeMail (Windows 11 x64)
+      - name: Fetch KDE Craft Qt 6 + KDE Frameworks 6 SDK (MSVC 2022 x64)
         shell: pwsh
         run: |
-          $qtRoot = "${{ steps.install-qt.outputs.qt-root-dir }}"
-          if (-not $qtRoot) { $qtRoot = $env:QT_ROOT_DIR }
-          $qtBin = Join-Path $qtRoot "bin"
-          $env:PATH = "$qtBin;$env:PATH"
-          $env:QMAKE = Join-Path $qtBin "qmake.exe"
-          & $env:QMAKE -v
-          cargo build --release --locked --bin tenebraemail
-      - name: Package Windows 11 Installer (Inno Setup .exe)
+          & scripts/fetch-windows-kf6.ps1 -Prefix "$PWD\target\craft-kf6" -CacheDir "$PWD\target\craft-cache"
+      - name: Build & Package Windows 11 Installer (KF6 + Kirigami + Breeze + QtWebEngine)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
           $version = $tag.TrimStart("v")
-          $stage = Join-Path $PWD "dist\tenebraemail-$version-windows-x64"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target\release\tenebraemail.exe" "$stage\tenebraemail.exe"
-          Copy-Item "data\tenebraemail.ico" "$stage\tenebraemail.ico"
-          Copy-Item "crates\tenebraemail-ui\icons\tenebraemail.svg" "$stage\tenebraemail.svg"
-          Copy-Item "LICENSE" "$stage\LICENSE.txt"
-          Copy-Item "README.md" "$stage\README.md"
-          $licensesDir = Join-Path $stage "licenses"
-          New-Item -ItemType Directory -Force -Path $licensesDir | Out-Null
-          Copy-Item "THIRD-PARTY-NOTICES.md" "$licensesDir\THIRD-PARTY-NOTICES.md"
-
-          $qtRoot = "${{ steps.install-qt.outputs.qt-root-dir }}"
-          if (-not $qtRoot) { $qtRoot = $env:QT_ROOT_DIR }
-          $qtBin = Join-Path $qtRoot "bin"
-          $windeployqt = Join-Path $qtBin "windeployqt.exe"
-          & $windeployqt --release --no-translations --no-opengl-sw --no-system-d3d-compiler --no-system-dxc-compiler --no-compiler-runtime --qmldir "crates\tenebraemail-ui\qml" "$stage\tenebraemail.exe"
-          if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
-
-          # Bundle MSVC C++ runtime DLLs so users do not need a separate VC++ Redistributable.
-          $crtDir = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($crtDir) {
-            Copy-Item (Join-Path $crtDir.FullName "*.dll") $stage
-            Write-Host "Bundled MSVC runtime DLLs from $($crtDir.FullName)"
-          }
-
-          $qtVer = (& (Join-Path $qtBin "qmake.exe") -query QT_VERSION)
-          @"
-          Qt $qtVer (https://www.qt.io) is used under the GNU Lesser General Public License version 3 (LGPL-3.0).
-          Qt source code is available from https://download.qt.io/official_releases/qt/.
-          The Qt libraries in this installation are unmodified and can be replaced with compatible builds.
-          "@ | Set-Content -Encoding utf8 (Join-Path $licensesDir "Qt-and-runtime.txt")
 
           # Locate Inno Setup (pre-installed on GitHub windows-latest; fallback to Chocolatey if absent).
           $iscc = @(
@@ -298,9 +253,12 @@ jobs:
           if (-not (Test-Path $iscc)) { throw "Inno Setup ISCC.exe not found" }
 
           $outDir = Join-Path $PWD "dist\release"
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          & $iscc /Q "/DAppVersion=$version" "/DDistDir=$stage" "/O$outDir" "packaging\windows\tenebraemail.iss"
-          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          & scripts/package-windows.ps1 `
+            -CraftPrefix "$PWD\target\craft-kf6" `
+            -NoZip `
+            -Iscc "$iscc" `
+            -OutDir "$outDir" `
+            -Version "$version"
           Get-ChildItem $outDir
       - uses: actions/upload-artifact@v7
         with:

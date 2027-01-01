@@ -3,10 +3,8 @@
 #include <QAction>
 #include <QApplication>
 #include <QCoreApplication>
-#include <QGuiApplication>
 #include <QIcon>
 #include <QString>
-#include <QTimer>
 
 #ifdef TENEBRAE_HAS_KF6_STATUSNOTIFIERITEM
 #include <KStatusNotifierItem>
@@ -65,41 +63,6 @@ void TrayManager::quitApplication() {
     destroyTray();
     QApplication::setQuitOnLastWindowClosed(true);
     QCoreApplication::quit();
-}
-
-void TrayManager::showNotification(const QString& title, const QString& body) {
-    if (QGuiApplication::platformName() == QStringLiteral("offscreen")) {
-        return;
-    }
-    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
-        return;
-    }
-
-    const QIcon notifIcon = buildMultiSizeTrayIcon(QStringLiteral(":/icons/tenebraemail-tray-unread.svg"));
-    const QIcon iconToUse = notifIcon.isNull()
-        ? QIcon(QStringLiteral(":/icons/tenebraemail.svg"))
-        : notifIcon;
-
-    if (m_qtTray && m_qtTray->isVisible()) {
-        m_qtTray->showMessage(title, body, iconToUse, 6000);
-        return;
-    }
-
-    // Background tray is disabled: show a transient system tray notification
-    // (on Windows 11 this appears as a native toast notification in Action Center).
-    auto* tempTray = new QSystemTrayIcon(this);
-    tempTray->setIcon(iconToUse);
-    tempTray->show();
-    tempTray->showMessage(title, body, iconToUse, 6000);
-    connect(tempTray, &QSystemTrayIcon::messageClicked, this, [this, tempTray]() {
-        emit toggleWindowRequested();
-        tempTray->hide();
-        tempTray->deleteLater();
-    });
-    QTimer::singleShot(8000, tempTray, [tempTray]() {
-        tempTray->hide();
-        tempTray->deleteLater();
-    });
 }
 
 QMenu* TrayManager::buildContextMenu() {

@@ -6,19 +6,14 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=cpp/kde_integration.h");
     println!("cargo:rerun-if-changed=cpp/kde_integration.cpp");
-    println!("cargo:rerun-if-changed=cpp/kirigami_fallback.h");
-    println!("cargo:rerun-if-changed=cpp/kirigami_fallback.cpp");
     println!("cargo:rerun-if-changed=cpp/rich_text_handler.h");
     println!("cargo:rerun-if-changed=cpp/rich_text_handler.cpp");
     println!("cargo:rerun-if-changed=cpp/tray_manager.h");
     println!("cargo:rerun-if-changed=cpp/tray_manager.cpp");
     println!("cargo:rerun-if-changed=icons/icons.qrc");
-    println!("cargo:rerun-if-changed=icons/fallback_icons.qrc");
     println!("cargo:rerun-if-changed=icons/tenebraemail.svg");
     println!("cargo:rerun-if-changed=icons/tenebraemail-tray.svg");
     println!("cargo:rerun-if-changed=icons/tenebraemail-tray-unread.svg");
-    println!("cargo:rerun-if-changed=qml_fallback/kirigami_fallback.qrc");
-    println!("cargo:rerun-if-changed=qml_fallback");
     println!("cargo:rerun-if-env-changed=KF6_PREFIX");
     println!("cargo:rerun-if-env-changed=CMAKE_PREFIX_PATH");
     println!("cargo:rerun-if-env-changed=TENEBRAE_NO_KDE");
@@ -51,18 +46,6 @@ fn main() {
         "Qt 6 moc failed on cpp/tray_manager.h"
     );
 
-    let moc_kirigami_out = out_dir.join("moc_kirigami_fallback.cpp");
-    let status_kirigami = Command::new(&moc_bin)
-        .arg("cpp/kirigami_fallback.h")
-        .arg("-o")
-        .arg(&moc_kirigami_out)
-        .status()
-        .expect("Failed to execute Qt 6 moc on kirigami_fallback.h");
-    assert!(
-        status_kirigami.success(),
-        "Qt 6 moc failed on cpp/kirigami_fallback.h"
-    );
-
     // 2. Discover KDE Frameworks 6 (KF6) headers & libraries on Linux and Windows (KDE Craft).
     let kf6 = discover_kf6();
     let qt_headers = find_qt6_headers_dir();
@@ -90,20 +73,16 @@ fn main() {
         QmlModule::new("org.tenebraemail.app").qml_files(qml_files),
     )
     .qrc("icons/icons.qrc")
-    .qrc("icons/fallback_icons.qrc")
-    .qrc("qml_fallback/kirigami_fallback.qrc")
     .qt_module("Quick")
     .qt_module("QuickControls2")
     .qt_module("Gui")
     .qt_module("Widgets")
     .file("src/bridge.rs")
     .cpp_file("cpp/kde_integration.cpp")
-    .cpp_file("cpp/kirigami_fallback.cpp")
     .cpp_file("cpp/rich_text_handler.cpp")
     .cpp_file("cpp/tray_manager.cpp")
     .cpp_file(moc_rich_out.to_str().expect("Non-UTF8 moc output path"))
-    .cpp_file(moc_tray_out.to_str().expect("Non-UTF8 moc output path"))
-    .cpp_file(moc_kirigami_out.to_str().expect("Non-UTF8 moc output path"));
+    .cpp_file(moc_tray_out.to_str().expect("Non-UTF8 moc output path"));
 
     if has_qt_webengine {
         builder = builder.qt_module("WebEngineQuick");
@@ -140,12 +119,20 @@ fn main() {
 }
 
 fn find_qt6_headers_dir() -> Option<PathBuf> {
-    let qmake_candidates = if cfg!(windows) {
-        vec!["qmake6.exe", "qmake.exe"]
+    let mut qmake_candidates: Vec<String> = Vec::new();
+    if let Ok(qm) = env::var("QMAKE") {
+        if !qm.trim().is_empty() {
+            qmake_candidates.push(qm);
+        }
+    }
+    if cfg!(windows) {
+        qmake_candidates.push("qmake6.exe".to_string());
+        qmake_candidates.push("qmake.exe".to_string());
     } else {
-        vec!["qmake6", "qmake"]
-    };
-    for qmake in qmake_candidates {
+        qmake_candidates.push("qmake6".to_string());
+        qmake_candidates.push("qmake".to_string());
+    }
+    for qmake in &qmake_candidates {
         if let Ok(output) = Command::new(qmake)
             .args(["-query", "QT_INSTALL_HEADERS"])
             .output()
@@ -162,13 +149,21 @@ fn find_qt6_headers_dir() -> Option<PathBuf> {
 }
 
 fn find_qt6_moc() -> Option<PathBuf> {
-    let qmake_candidates = if cfg!(windows) {
-        vec!["qmake6.exe", "qmake.exe"]
+    let mut qmake_candidates: Vec<String> = Vec::new();
+    if let Ok(qm) = env::var("QMAKE") {
+        if !qm.trim().is_empty() {
+            qmake_candidates.push(qm);
+        }
+    }
+    if cfg!(windows) {
+        qmake_candidates.push("qmake6.exe".to_string());
+        qmake_candidates.push("qmake.exe".to_string());
     } else {
-        vec!["qmake6", "qmake"]
-    };
+        qmake_candidates.push("qmake6".to_string());
+        qmake_candidates.push("qmake".to_string());
+    }
 
-    for qmake in qmake_candidates {
+    for qmake in &qmake_candidates {
         if let Ok(output) = Command::new(qmake)
             .args(["-query", "QT_HOST_LIBEXECS"])
             .output()
@@ -240,6 +235,7 @@ fn discover_kf6() -> Kf6Discovery {
     }
 
     let modules = [
+        ("BreezeIcons", "KF6BreezeIcons", "TENEBRAE_HAS_KF6_BREEZEICONS"),
         ("KCoreAddons", "KF6CoreAddons", "TENEBRAE_HAS_KF6_COREADDONS"),
         ("KI18n", "KF6I18n", "TENEBRAE_HAS_KF6_I18N"),
         ("KI18nQml", "KF6I18nQml", "TENEBRAE_HAS_KF6_I18NQML"),

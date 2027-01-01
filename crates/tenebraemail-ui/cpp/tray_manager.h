@@ -28,7 +28,6 @@ public:
     void setUnreadCount(int count);
 
     Q_INVOKABLE void quitApplication();
-    void showNotification(const QString& title, const QString& body);
 
 signals:
     void enabledChanged();
