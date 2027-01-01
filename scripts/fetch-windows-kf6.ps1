@@ -203,7 +203,7 @@ if (-not (Test-Path (Join-Path $Prefix 'include\qt6\QtCore'))) {
 # Craft places QtWebEngine resource packs in bin/, while windeployqt expects them under resources/.
 $craftResources = Join-Path $Prefix 'resources'
 New-Item -ItemType Directory -Force -Path $craftResources | Out-Null
-foreach ($pat in @('icudtl.dat', 'qtwebengine*.pak')) {
+foreach ($pat in @('icudtl.dat', 'qtwebengine*.pak', 'v8_context_snapshot*.bin', 'snapshot_blob*.bin')) {
     Get-ChildItem -Path $binDir -Filter $pat -ErrorAction SilentlyContinue | ForEach-Object {
         $dst = Join-Path $craftResources $_.Name
         if (-not (Test-Path $dst)) {

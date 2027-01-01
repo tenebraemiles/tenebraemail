@@ -42,15 +42,26 @@ Item {
             + "</body></html>"
     }
 
+    property string _lastLoadedDoc: ""
+
+    function applyDocument(force) {
+        var doc = root.buildDocument()
+        if (!force && doc === _lastLoadedDoc) {
+            return
+        }
+        _lastLoadedDoc = doc
+        webView.loadHtml(doc, "about:blank")
+    }
+
     function scheduleReload() {
         reloadTimer.restart()
     }
 
     Timer {
         id: reloadTimer
-        interval: 15
+        interval: 40
         repeat: false
-        onTriggered: webView.loadHtml(root.buildDocument(), "about:blank")
+        onTriggered: root.applyDocument(false)
     }
 
     onHtmlContentChanged: scheduleReload()
@@ -58,7 +69,11 @@ Item {
     onBodyTextChanged: scheduleReload()
     onLinkColorChanged: scheduleReload()
     onDarkCanvasChanged: scheduleReload()
-    Component.onCompleted: webView.loadHtml(root.buildDocument(), "about:blank")
+    Component.onCompleted: {
+        if (htmlContent && htmlContent.length > 0) {
+            root.applyDocument(true)
+        }
+    }
 
     WebEngineView {
         id: webView

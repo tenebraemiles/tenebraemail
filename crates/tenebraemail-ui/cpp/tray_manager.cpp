@@ -5,6 +5,7 @@
 #include <QCoreApplication>
 #include <QIcon>
 #include <QString>
+#include <QStyle>
 
 #ifdef TENEBRAE_HAS_KF6_STATUSNOTIFIERITEM
 #include <KStatusNotifierItem>
@@ -65,10 +66,32 @@ void TrayManager::quitApplication() {
     QCoreApplication::quit();
 }
 
+void TrayManager::applyPalette(const QPalette& palette) {
+    if (!m_menu) {
+        return;
+    }
+    m_menu->setPalette(palette);
+    if (auto* st = m_menu->style()) {
+        st->unpolish(m_menu);
+        st->polish(m_menu);
+    }
+    if (m_syncAction) {
+        m_syncAction->setIcon(QIcon::fromTheme(QStringLiteral("view-refresh")));
+    }
+    if (m_composeAction) {
+        m_composeAction->setIcon(QIcon::fromTheme(QStringLiteral("mail-message-new")));
+    }
+    if (m_quitAction) {
+        m_quitAction->setIcon(QIcon::fromTheme(QStringLiteral("application-exit")));
+    }
+    m_menu->update();
+}
+
 QMenu* TrayManager::buildContextMenu() {
     auto* menu = new QMenu();
+    menu->setPalette(QApplication::palette());
 
-    QIcon appIcon(QStringLiteral(":/icons/tenebraemail.svg"));
+    QIcon appIcon = buildMultiSizeTrayIcon(QStringLiteral(":/icons/tenebraemail.svg"));
     if (appIcon.isNull()) {
         appIcon = QIcon::fromTheme(QStringLiteral("internet-mail"));
     }
@@ -77,22 +100,22 @@ QMenu* TrayManager::buildContextMenu() {
         QStringLiteral("Show / Hide TenebraeMail"));
     connect(toggleAction, &QAction::triggered, this, &TrayManager::toggleWindowRequested);
 
-    QAction* syncAction = menu->addAction(
+    m_syncAction = menu->addAction(
         QIcon::fromTheme(QStringLiteral("view-refresh")),
         QStringLiteral("Check for New Mail"));
-    connect(syncAction, &QAction::triggered, this, &TrayManager::syncRequested);
+    connect(m_syncAction, &QAction::triggered, this, &TrayManager::syncRequested);
 
-    QAction* composeAction = menu->addAction(
+    m_composeAction = menu->addAction(
         QIcon::fromTheme(QStringLiteral("mail-message-new")),
         QStringLiteral("New Message"));
-    connect(composeAction, &QAction::triggered, this, &TrayManager::composeRequested);
+    connect(m_composeAction, &QAction::triggered, this, &TrayManager::composeRequested);
 
     menu->addSeparator();
 
-    QAction* quitAction = menu->addAction(
+    m_quitAction = menu->addAction(
         QIcon::fromTheme(QStringLiteral("application-exit")),
         QStringLiteral("Quit TenebraeMail"));
-    connect(quitAction, &QAction::triggered, this, &TrayManager::quitRequested);
+    connect(m_quitAction, &QAction::triggered, this, &TrayManager::quitRequested);
 
     return menu;
 }

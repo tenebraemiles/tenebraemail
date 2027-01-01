@@ -2757,7 +2757,7 @@ dependencies = [
 
 [[package]]
 name = "tenebraemail"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "chrono",
  "cxx",
@@ -2775,7 +2775,7 @@ dependencies = [
 
 [[package]]
 name = "tenebraemail-core"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "ammonia",
  "argon2",

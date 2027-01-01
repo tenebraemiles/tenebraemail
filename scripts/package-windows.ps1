@@ -148,7 +148,7 @@ Copy-Item 'target\release\tenebraemail.exe' $dist
 # Ensure Craft's WebEngine resource packs exist under $CraftPrefix\resources for windeployqt.
 $craftResDir = Join-Path $CraftPrefix 'resources'
 New-Item -ItemType Directory -Force -Path $craftResDir | Out-Null
-foreach ($resPat in @('icudtl.dat', 'qtwebengine*.pak')) {
+foreach ($resPat in @('icudtl.dat', 'qtwebengine*.pak', 'v8_context_snapshot*.bin', 'snapshot_blob*.bin')) {
     Get-ChildItem -Path $qtBin -Filter $resPat -ErrorAction SilentlyContinue | ForEach-Object {
         $dstRes = Join-Path $craftResDir $_.Name
         if (-not (Test-Path $dstRes)) {
@@ -208,14 +208,21 @@ foreach ($weBin in @('QtWebEngineProcess.exe', 'snoretoast.exe')) {
 }
 $distResources = Join-Path $dist 'resources'
 New-Item -ItemType Directory -Force -Path $distResources | Out-Null
-foreach ($resPattern in @('icudtl.dat', 'qtwebengine*.pak')) {
+foreach ($resPattern in @('icudtl.dat', 'qtwebengine*.pak', 'v8_context_snapshot*.bin', 'snapshot_blob*.bin')) {
     Get-ChildItem -Path $qtBin -Filter $resPattern -ErrorAction SilentlyContinue | ForEach-Object {
         Copy-Item -Force $_.FullName $distResources
+        if ($_.Extension -eq '.bin') {
+            # Chromium also probes next to QtWebEngineProcess.exe for V8 snapshots.
+            Copy-Item -Force $_.FullName $dist
+        }
     }
     $craftRes = Join-Path $CraftPrefix 'resources'
     if (Test-Path $craftRes) {
         Get-ChildItem -Path $craftRes -Filter $resPattern -ErrorAction SilentlyContinue | ForEach-Object {
             Copy-Item -Force $_.FullName $distResources
+            if ($_.Extension -eq '.bin') {
+                Copy-Item -Force $_.FullName $dist
+            }
         }
     }
 }

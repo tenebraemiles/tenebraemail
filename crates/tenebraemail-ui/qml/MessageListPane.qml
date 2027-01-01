@@ -286,6 +286,7 @@ Rectangle {
         property bool bold: false
         property bool italic: false
         property real textOpacity: 1.0
+        property color textColor: Kirigami.Theme.textColor
         property int horizontalAlignment: Text.AlignLeft
         readonly property bool truncated: eslLabel.truncated
         clip: true
@@ -298,6 +299,7 @@ Rectangle {
             anchors.baselineOffset: Math.round((normalFontMetrics.ascent - normalFontMetrics.descent) / 2)
             text: esl.text
             textFormat: Text.PlainText
+            color: esl.textColor
             font.bold: esl.bold
             font.italic: esl.italic
             opacity: esl.textOpacity
@@ -1374,6 +1376,7 @@ Rectangle {
                                 text: pane.displaySubject(modelData.subject)
                                 bold: !modelData.flags.seen
                                 italic: pane.isNoSubject(modelData.subject)
+                                textColor: rowDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                                 textOpacity: pane.isNoSubject(modelData.subject) ? 0.72 : 1.0
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
@@ -1389,6 +1392,7 @@ Rectangle {
                             Layout.fillHeight: true
                             text: pane.singleLineText(pane.correspondentName(modelData))
                             bold: !modelData.flags.seen
+                            textColor: rowDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                             textOpacity: !modelData.flags.seen ? 0.98 : 0.82
                             Controls.ToolTip.visible: correspLabel.truncated && correspHover.hovered
                             Controls.ToolTip.text: correspLabel.text
@@ -1404,6 +1408,7 @@ Rectangle {
                             Layout.fillHeight: true
                             text: pane.formatTableDate(modelData.date)
                             textFormat: Text.PlainText
+                            color: rowDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                             font.bold: !modelData.flags.seen
                             font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
                             opacity: !modelData.flags.seen ? 0.95 : 0.72
@@ -1426,6 +1431,7 @@ Rectangle {
                             Layout.fillHeight: true
                             text: pane.formatSize(modelData.size_bytes)
                             textFormat: Text.PlainText
+                            color: rowDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                             font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
                             opacity: 0.68
                             elide: Text.ElideRight
@@ -1500,6 +1506,7 @@ Rectangle {
                                 EmojiSafeLine {
                                     text: pane.singleLineText(pane.senderName(modelData))
                                     bold: !modelData.flags.seen
+                                    textColor: rowDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                                     Layout.fillWidth: true
                                     Layout.minimumWidth: 0
                                     Layout.fillHeight: true
@@ -1519,6 +1526,7 @@ Rectangle {
                                 Controls.Label {
                                     text: pane.formatShortDate(modelData.date)
                                     textFormat: Text.PlainText
+                                    color: rowDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                                     font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
                                     opacity: 0.7
                                     verticalAlignment: Text.AlignVCenter
@@ -1534,6 +1542,7 @@ Rectangle {
                                     text: pane.displaySubject(modelData.subject)
                                     bold: !modelData.flags.seen
                                     italic: pane.isNoSubject(modelData.subject)
+                                    textColor: rowDelegate.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
                                     textOpacity: pane.isNoSubject(modelData.subject) ? 0.72 : 1.0
                                     Layout.fillWidth: true
                                     Layout.minimumWidth: 0

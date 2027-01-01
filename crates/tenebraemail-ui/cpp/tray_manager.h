@@ -1,11 +1,13 @@
 #pragma once
 
 #include <QObject>
+#include <QPalette>
 #include <QPointer>
 #include <QMenu>
 #include <QSystemTrayIcon>
 #include <memory>
 
+class QAction;
 class KStatusNotifierItem;
 
 /// Cross-platform System Tray manager supporting:
@@ -28,6 +30,7 @@ public:
     void setUnreadCount(int count);
 
     Q_INVOKABLE void quitApplication();
+    void applyPalette(const QPalette& palette);
 
 signals:
     void enabledChanged();
@@ -47,6 +50,9 @@ private:
     int m_unreadCount = 0;
 
     QPointer<QMenu> m_menu;
+    QPointer<QAction> m_syncAction;
+    QPointer<QAction> m_composeAction;
+    QPointer<QAction> m_quitAction;
 #ifdef TENEBRAE_HAS_KF6_STATUSNOTIFIERITEM
     QPointer<KStatusNotifierItem> m_sni;
 #endif
