@@ -6,14 +6,19 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=cpp/kde_integration.h");
     println!("cargo:rerun-if-changed=cpp/kde_integration.cpp");
+    println!("cargo:rerun-if-changed=cpp/kirigami_fallback.h");
+    println!("cargo:rerun-if-changed=cpp/kirigami_fallback.cpp");
     println!("cargo:rerun-if-changed=cpp/rich_text_handler.h");
     println!("cargo:rerun-if-changed=cpp/rich_text_handler.cpp");
     println!("cargo:rerun-if-changed=cpp/tray_manager.h");
     println!("cargo:rerun-if-changed=cpp/tray_manager.cpp");
     println!("cargo:rerun-if-changed=icons/icons.qrc");
+    println!("cargo:rerun-if-changed=icons/fallback_icons.qrc");
     println!("cargo:rerun-if-changed=icons/tenebraemail.svg");
     println!("cargo:rerun-if-changed=icons/tenebraemail-tray.svg");
     println!("cargo:rerun-if-changed=icons/tenebraemail-tray-unread.svg");
+    println!("cargo:rerun-if-changed=qml_fallback/kirigami_fallback.qrc");
+    println!("cargo:rerun-if-changed=qml_fallback");
     println!("cargo:rerun-if-env-changed=KF6_PREFIX");
     println!("cargo:rerun-if-env-changed=CMAKE_PREFIX_PATH");
     println!("cargo:rerun-if-env-changed=TENEBRAE_NO_KDE");
@@ -46,6 +51,18 @@ fn main() {
         "Qt 6 moc failed on cpp/tray_manager.h"
     );
 
+    let moc_kirigami_out = out_dir.join("moc_kirigami_fallback.cpp");
+    let status_kirigami = Command::new(&moc_bin)
+        .arg("cpp/kirigami_fallback.h")
+        .arg("-o")
+        .arg(&moc_kirigami_out)
+        .status()
+        .expect("Failed to execute Qt 6 moc on kirigami_fallback.h");
+    assert!(
+        status_kirigami.success(),
+        "Qt 6 moc failed on cpp/kirigami_fallback.h"
+    );
+
     // 2. Discover KDE Frameworks 6 (KF6) headers & libraries on Linux and Windows (KDE Craft).
     let kf6 = discover_kf6();
     let qt_headers = find_qt6_headers_dir();
@@ -73,16 +90,20 @@ fn main() {
         QmlModule::new("org.tenebraemail.app").qml_files(qml_files),
     )
     .qrc("icons/icons.qrc")
+    .qrc("icons/fallback_icons.qrc")
+    .qrc("qml_fallback/kirigami_fallback.qrc")
     .qt_module("Quick")
     .qt_module("QuickControls2")
     .qt_module("Gui")
     .qt_module("Widgets")
     .file("src/bridge.rs")
     .cpp_file("cpp/kde_integration.cpp")
+    .cpp_file("cpp/kirigami_fallback.cpp")
     .cpp_file("cpp/rich_text_handler.cpp")
     .cpp_file("cpp/tray_manager.cpp")
     .cpp_file(moc_rich_out.to_str().expect("Non-UTF8 moc output path"))
-    .cpp_file(moc_tray_out.to_str().expect("Non-UTF8 moc output path"));
+    .cpp_file(moc_tray_out.to_str().expect("Non-UTF8 moc output path"))
+    .cpp_file(moc_kirigami_out.to_str().expect("Non-UTF8 moc output path"));
 
     if has_qt_webengine {
         builder = builder.qt_module("WebEngineQuick");

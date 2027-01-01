@@ -1,0 +1,14 @@
+<RCC>
+  <qresource prefix="/kirigami_fallback">
+    <file>Action.qml</file>
+    <file>ApplicationWindow.qml</file>
+    <file>FormLayout.qml</file>
+    <file>Heading.qml</file>
+    <file>InlineMessage.qml</file>
+    <file>OverlayDrawer.qml</file>
+    <file>Page.qml</file>
+    <file>PlaceholderMessage.qml</file>
+    <file>SearchField.qml</file>
+    <file>Separator.qml</file>
+  </qresource>
+</RCC>

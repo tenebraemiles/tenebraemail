@@ -161,7 +161,9 @@ Controls.Dialog {
                         Kirigami.FormData.label: "Interface:"
                         text: (typeof tenebraeKf6Enabled !== "undefined" && tenebraeKf6Enabled)
                               ? "Qt 6 + KDE Frameworks 6 (Kirigami, KCoreAddons, KI18n, KIconThemes, KNotifications, KStatusNotifierItem, Breeze Icons) via KDAB CXX-Qt"
-                              : "Qt 6 + Kirigami 6 via KDAB CXX-Qt"
+                              : ((typeof tenebraeKirigamiNative !== "undefined" && tenebraeKirigamiNative)
+                                 ? "Qt 6 + Kirigami 6 via KDAB CXX-Qt"
+                                 : "Qt 6 (Quick Controls 2 / Fusion) via KDAB CXX-Qt")
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
                     }

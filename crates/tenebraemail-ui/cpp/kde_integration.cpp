@@ -1,17 +1,24 @@
 #include "kde_integration.h"
+#include "kirigami_fallback.h"
 #include "rich_text_handler.h"
 #include "tray_manager.h"
 
 #include <QApplication>
 #include <QColor>
+#include <QDir>
+#include <QFileInfo>
 #include <QGuiApplication>
+#include <QIcon>
+#include <QLibraryInfo>
+#include <QMetaObject>
 #include <QPalette>
+#include <QPointer>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QStandardPaths>
 #include <QString>
-#include <QIcon>
+#include <QStringList>
 #include <QUrl>
 #include <QtGlobal>
 #include <QtQml>
@@ -42,6 +49,61 @@
 
 namespace {
 QtMessageHandler g_prev_qt_msg_handler = nullptr;
+QPointer<TrayManager> g_tray_manager;
+
+bool hasQmlModuleInPaths(const QStringList& paths, const QString& relativeModulePath) {
+    for (const QString& rawPath : paths) {
+        if (rawPath.isEmpty() || rawPath.startsWith(QLatin1String("qrc:"))) {
+            continue;
+        }
+        const QString qmldirPath = QDir(rawPath).filePath(relativeModulePath + QStringLiteral("/qmldir"));
+        if (QFileInfo::exists(qmldirPath)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QStringList collectCandidateQmlImportPaths() {
+    QStringList paths;
+    const QString appDir = QCoreApplication::applicationDirPath();
+    if (!appDir.isEmpty()) {
+        paths << appDir;
+        paths << QDir(appDir).filePath(QStringLiteral("qml"));
+        paths << QDir(appDir).filePath(QStringLiteral("../qml"));
+    }
+    for (const char* envVar : {"QML_IMPORT_PATH", "QML2_IMPORT_PATH"}) {
+        const QString val = qEnvironmentVariable(envVar);
+        if (!val.isEmpty()) {
+            const QStringList split = val.split(QDir::listSeparator(), Qt::SkipEmptyParts);
+            paths.append(split);
+        }
+    }
+    const QString qtQmlPath = QLibraryInfo::path(QLibraryInfo::QmlImportsPath);
+    if (!qtQmlPath.isEmpty()) {
+        paths << qtQmlPath;
+    }
+    return paths;
+}
+
+void installFallbackIconTheme() {
+    QStringList fallbackPaths = QIcon::fallbackSearchPaths();
+    if (!fallbackPaths.contains(QStringLiteral(":/icons"))) {
+        fallbackPaths.append(QStringLiteral(":/icons"));
+        QIcon::setFallbackSearchPaths(fallbackPaths);
+    }
+    if (QIcon::fallbackThemeName().isEmpty()) {
+        QIcon::setFallbackThemeName(QStringLiteral("fallback"));
+    }
+    if (QIcon::themeName().isEmpty()) {
+        QStringList themePaths = QIcon::themeSearchPaths();
+        if (!themePaths.contains(QStringLiteral(":/icons"))) {
+            themePaths.append(QStringLiteral(":/icons"));
+            QIcon::setThemeSearchPaths(themePaths);
+        }
+        QIcon::setThemeName(QStringLiteral("fallback"));
+    }
+}
 
 void tenebrae_qt_message_handler(
     QtMsgType type,
@@ -85,10 +147,16 @@ void tenebrae_init_kde_frameworks(const char* app_name, const char* version) {
 #ifdef TENEBRAE_HAS_KF6_ICONTHEMES
     KIconTheme::initTheme();
 #endif
+    installFallbackIconTheme();
 
-    // Prefer native KDE desktop QQC2 style when available (Linux Plasma & KDE on Windows).
+    // Prefer native KDE desktop QQC2 style when `org.kde.desktop` is installed;
+    // otherwise fall back to Qt's built-in Fusion style (clean custom palette support on Windows).
     if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE")) {
-        QQuickStyle::setStyle(QStringLiteral("org.kde.desktop"));
+        const bool hasKdeDesktopStyle = hasQmlModuleInPaths(
+            collectCandidateQmlImportPaths(), QStringLiteral("org/kde/desktop"));
+        QQuickStyle::setStyle(hasKdeDesktopStyle
+                                  ? QStringLiteral("org.kde.desktop")
+                                  : QStringLiteral("Fusion"));
     }
 
 #ifdef TENEBRAE_HAS_KF6_I18N
@@ -133,6 +201,12 @@ void tenebrae_attach_kde_qml_context(void* qml_engine_ptr) {
     }
     auto* engine = static_cast<QQmlApplicationEngine*>(qml_engine_ptr);
 
+    const bool hasNativeKirigami = hasQmlModuleInPaths(
+        engine->importPathList(), QStringLiteral("org/kde/kirigami"));
+    if (!hasNativeKirigami) {
+        tenebrae_register_kirigami_fallback(engine);
+    }
+
 #ifdef TENEBRAE_HAS_KF6_I18NQML
     auto* ctx = new KLocalizedQmlContext(engine);
     engine->rootContext()->setContextObject(ctx);
@@ -144,6 +218,7 @@ void tenebrae_attach_kde_qml_context(void* qml_engine_ptr) {
 #else
     engine->rootContext()->setContextProperty(QStringLiteral("tenebraeKf6Enabled"), false);
 #endif
+    engine->rootContext()->setContextProperty(QStringLiteral("tenebraeKirigamiNative"), hasNativeKirigami);
 
 #ifdef TENEBRAE_HAS_QT_WEBENGINE
     engine->rootContext()->setContextProperty(QStringLiteral("tenebraeWebEngineEnabled"), true);
@@ -152,6 +227,7 @@ void tenebrae_attach_kde_qml_context(void* qml_engine_ptr) {
 #endif
 
     auto* tray = new TrayManager(engine);
+    g_tray_manager = tray;
     engine->rootContext()->setContextProperty(QStringLiteral("tenebraeTray"), tray);
 }
 
@@ -194,8 +270,16 @@ void tenebrae_send_kde_notification(const char* title, const char* body) {
     notification->setComponentName(QStringLiteral("tenebraemail"));
     notification->sendEvent();
 #else
-    Q_UNUSED(qTitle);
-    Q_UNUSED(qBody);
+    if (auto* app = QCoreApplication::instance()) {
+        QMetaObject::invokeMethod(
+            app,
+            [qTitle, qBody]() {
+                if (g_tray_manager) {
+                    g_tray_manager->showNotification(qTitle, qBody);
+                }
+            },
+            Qt::QueuedConnection);
+    }
 #endif
 }
 
