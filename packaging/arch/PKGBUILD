@@ -1,6 +1,6 @@
 # Maintainer: TenebraeMail Contributors
 pkgname=tenebraemail
-pkgver=0.4.1
+pkgver=0.4.2
 pkgrel=1
 pkgdesc="Lightweight cross-platform desktop email client in Rust with KDE Frameworks 6 & Kirigami 6"
 arch=('x86_64')

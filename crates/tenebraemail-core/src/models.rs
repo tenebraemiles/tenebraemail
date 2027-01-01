@@ -103,8 +103,10 @@ impl FolderRole {
             "important" | "importante" | "importantes" | "wichtig" => Self::Important,
             "sent" | "sent items" | "sent mail" | "enviados" | "e-mails enviados" => Self::Sent,
             "drafts" | "draft" | "rascunhos" | "borradores" | "entwürfe" => Self::Drafts,
-            "trash" | "deleted" | "deleted items" | "bin" | "lixeira" | "papelera" => Self::Trash,
-            "junk" | "spam" | "junk e-mail" | "lixo eletrônico" => Self::Junk,
+            "trash" | "deleted" | "deleted items" | "deleted messages" | "bin" | "lixeira"
+            | "papelera" | "corbeille" | "papierkorb" => Self::Trash,
+            "junk" | "spam" | "spams" | "junk e-mail" | "junk email" | "bulk" | "bulk mail"
+            | "lixo eletrônico" | "lixo eletronico" => Self::Junk,
             "archive" | "archives" | "all mail" | "todos os e-mails" | "todos" => Self::Archive,
             _ => Self::Custom,
         }
@@ -112,6 +114,13 @@ impl FolderRole {
 
     pub fn is_system(self) -> bool {
         self != Self::Custom
+    }
+
+    /// Returns true if newly arrived unread mail in a folder with this role may trigger
+    /// desktop notifications and "new mail" highlights.
+    /// Excludes Spam/Junk, Trash, Sent, and Drafts.
+    pub fn allows_notifications(self) -> bool {
+        !matches!(self, Self::Junk | Self::Trash | Self::Sent | Self::Drafts)
     }
 
     pub fn sort_order(self) -> u8 {
@@ -274,6 +283,70 @@ pub struct Folder {
     pub unread_count: u32,
     pub total_count: u32,
     pub uid_validity: Option<u32>,
+    /// True when genuinely new, unread, notifiable mail arrived in this folder since
+    /// the user last visited or interacted with it (used for Thunderbird-style counter coloring).
+    #[serde(default)]
+    pub has_new_messages: bool,
+}
+
+impl Folder {
+    /// Returns true if newly arrived unread mail in this folder may trigger desktop
+    /// notifications and "new mail" counter highlighting (excludes Spam/Junk, Trash,
+    /// Sent, Drafts, and any subfolders nested beneath Spam or Trash).
+    pub fn allows_notifications(&self) -> bool {
+        if !self.role.allows_notifications() {
+            return false;
+        }
+        let path_to_check = if !self.full_path.trim().is_empty() {
+            self.full_path.as_str()
+        } else {
+            self.remote_path.as_str()
+        };
+        for seg in path_to_check.split('/') {
+            let clean = strip_gmail_prefix(seg.trim()).to_ascii_lowercase();
+            if matches!(
+                clean.as_str(),
+                "spam"
+                    | "spams"
+                    | "junk"
+                    | "junk email"
+                    | "junk e-mail"
+                    | "bulk"
+                    | "bulk mail"
+                    | "lixo eletrônico"
+                    | "lixo eletronico"
+                    | "trash"
+                    | "deleted"
+                    | "deleted items"
+                    | "deleted messages"
+                    | "bin"
+                    | "lixeira"
+                    | "papelera"
+                    | "corbeille"
+                    | "papierkorb"
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Summary of a remote account synchronization run.
+#[derive(Debug, Clone, Default)]
+pub struct SyncReport {
+    /// Number of messages newly inserted into the local encrypted cache during this sync
+    /// (excludes updates to already-cached messages).
+    pub newly_cached_count: usize,
+    /// Number of genuinely new, unread, notifiable messages (never notified before,
+    /// deduplicated by Message-ID across folders, and excluding Spam/Trash/Sent/Drafts).
+    pub new_notifiable_count: usize,
+    /// Folder IDs that received genuinely new unread notifiable messages during this sync.
+    pub folders_with_new_mail: Vec<String>,
+    /// Sender display label of the newest notifiable message (for single-mail notification body).
+    pub latest_notifiable_sender: Option<String>,
+    /// Subject of the newest notifiable message.
+    pub latest_notifiable_subject: Option<String>,
 }
 
 /// Organizes a flat list of folders (from IMAP/Gmail/JMAP/cache) into a clean hierarchical
@@ -375,6 +448,7 @@ pub fn organize_folder_hierarchy(account_id: &str, raw_folders: Vec<Folder>) -> 
                         unread_count: 0,
                         total_count: 0,
                         uid_validity: None,
+                        has_new_messages: false,
                     },
                 );
             }
@@ -745,6 +819,7 @@ mod tests {
             unread_count: 0,
             total_count: 0,
             uid_validity: None,
+            has_new_messages: false,
         }
     }
 

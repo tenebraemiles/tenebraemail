@@ -183,6 +183,7 @@ async fn list_folders_on_session(
             unread_count: 0,
             total_count: 0,
             uid_validity: None,
+            has_new_messages: false,
         });
     }
     Ok(crate::models::organize_folder_hierarchy(&account.id, folders))

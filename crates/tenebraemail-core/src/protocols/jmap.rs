@@ -239,6 +239,7 @@ pub async fn list_folders(
             unread_count,
             total_count,
             uid_validity: None,
+            has_new_messages: false,
         });
     }
     Ok(folders)
@@ -517,6 +518,7 @@ pub async fn sync_account_single_session(
             unread_count,
             total_count,
             uid_validity: None,
+            has_new_messages: false,
         });
     }
 
@@ -561,8 +563,28 @@ pub async fn sync_account_single_session(
         });
     }
 
+    let mut fetch_order: Vec<usize> = folders
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.selectable && f.total_count > 0)
+        .map(|(idx, _)| idx)
+        .collect();
+    // Fetch Inbox and Custom folders before Archive/All Mail/Junk/Trash so cross-folder
+    // notification attribution always prefers Inbox/Custom over Archive.
+    fetch_order.sort_by_key(|&idx| match folders[idx].role {
+        FolderRole::Inbox => 0u8,
+        FolderRole::Custom => 1,
+        FolderRole::Important | FolderRole::Starred => 2,
+        FolderRole::Archive => 3,
+        FolderRole::Sent => 4,
+        FolderRole::Drafts => 5,
+        FolderRole::Junk => 6,
+        FolderRole::Trash => 7,
+    });
+
     let mut all_msgs = Vec::new();
-    for folder in folders.iter().filter(|f| f.selectable && f.total_count > 0) {
+    for idx in fetch_order {
+        let folder = &folders[idx];
         let folder_limit = if matches!(
             folder.role,
             FolderRole::Inbox | FolderRole::Sent | FolderRole::Drafts

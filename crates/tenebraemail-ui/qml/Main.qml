@@ -1129,6 +1129,7 @@ Kirigami.ApplicationWindow {
                             id: sysFolderItem
                             required property var modelData
                             readonly property bool isDropTarget: root.dragMessagesActive && root.dropHoverFolderId === modelData.id
+                            readonly property bool hasNewMail: !!modelData.has_new_messages && modelData.unread_count > 0
                             Layout.fillWidth: true
                             highlighted: modelData.id === mailController.selectedFolderId || isDropTarget
                             Controls.ToolTip.text: modelData.full_path || modelData.name
@@ -1176,6 +1177,9 @@ Kirigami.ApplicationWindow {
                                 Controls.Label {
                                     text: modelData.name
                                     font.bold: modelData.unread_count > 0
+                                    color: sysFolderItem.highlighted
+                                           ? Kirigami.Theme.highlightedTextColor
+                                           : (sysFolderItem.hasNewMail ? Kirigami.Theme.highlightColor : Kirigami.Theme.textColor)
                                     elide: Text.ElideRight
                                     Layout.fillWidth: true
                                 }
@@ -1191,7 +1195,19 @@ Kirigami.ApplicationWindow {
                                 }
                                 Rectangle {
                                     visible: modelData.unread_count > 0
-                                    color: Kirigami.Theme.highlightColor
+                                    color: sysFolderItem.hasNewMail
+                                           ? Kirigami.Theme.highlightColor
+                                           : (sysFolderItem.highlighted
+                                              ? Qt.rgba(Kirigami.Theme.highlightedTextColor.r,
+                                                        Kirigami.Theme.highlightedTextColor.g,
+                                                        Kirigami.Theme.highlightedTextColor.b, 0.24)
+                                              : Qt.rgba(Kirigami.Theme.textColor.r,
+                                                        Kirigami.Theme.textColor.g,
+                                                        Kirigami.Theme.textColor.b, 0.16))
+                                    border.width: (sysFolderItem.hasNewMail && sysFolderItem.highlighted) ? 1 : 0
+                                    border.color: Qt.rgba(Kirigami.Theme.highlightedTextColor.r,
+                                                          Kirigami.Theme.highlightedTextColor.g,
+                                                          Kirigami.Theme.highlightedTextColor.b, 0.5)
                                     radius: height / 2
                                     implicitWidth: Math.max(sysUnreadText.implicitWidth + 10, 20)
                                     implicitHeight: 18
@@ -1199,7 +1215,10 @@ Kirigami.ApplicationWindow {
                                         id: sysUnreadText
                                         anchors.centerIn: parent
                                         text: modelData.unread_count
-                                        color: Kirigami.Theme.highlightedTextColor
+                                        color: (sysFolderItem.hasNewMail || sysFolderItem.highlighted)
+                                               ? Kirigami.Theme.highlightedTextColor
+                                               : Kirigami.Theme.textColor
+                                        opacity: sysFolderItem.hasNewMail ? 1.0 : 0.85
                                         font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
                                         font.bold: true
                                     }
@@ -1234,6 +1253,7 @@ Kirigami.ApplicationWindow {
                             property bool isHidden: root.isFolderHiddenByCollapse(modelData)
                             property bool isExpanded: !root.isFolderCollapsed(modelData.full_path)
                             readonly property bool isDropTarget: root.dragMessagesActive && root.dropHoverFolderId === modelData.id
+                            readonly property bool hasNewMail: !!modelData.has_new_messages && modelData.unread_count > 0
 
                             visible: !isHidden
                             Layout.fillWidth: true
@@ -1301,6 +1321,9 @@ Kirigami.ApplicationWindow {
                                     text: modelData.name
                                     font.bold: modelData.unread_count > 0 || (modelData.has_children && modelData.depth === 0)
                                     font.italic: !modelData.selectable
+                                    color: customFolderItem.highlighted
+                                           ? Kirigami.Theme.highlightedTextColor
+                                           : (customFolderItem.hasNewMail ? Kirigami.Theme.highlightColor : Kirigami.Theme.textColor)
                                     opacity: modelData.selectable ? 1.0 : 0.85
                                     elide: Text.ElideRight
                                     Layout.fillWidth: true
@@ -1308,7 +1331,19 @@ Kirigami.ApplicationWindow {
 
                                 Rectangle {
                                     visible: modelData.unread_count > 0
-                                    color: Kirigami.Theme.highlightColor
+                                    color: customFolderItem.hasNewMail
+                                           ? Kirigami.Theme.highlightColor
+                                           : (customFolderItem.highlighted
+                                              ? Qt.rgba(Kirigami.Theme.highlightedTextColor.r,
+                                                        Kirigami.Theme.highlightedTextColor.g,
+                                                        Kirigami.Theme.highlightedTextColor.b, 0.24)
+                                              : Qt.rgba(Kirigami.Theme.textColor.r,
+                                                        Kirigami.Theme.textColor.g,
+                                                        Kirigami.Theme.textColor.b, 0.16))
+                                    border.width: (customFolderItem.hasNewMail && customFolderItem.highlighted) ? 1 : 0
+                                    border.color: Qt.rgba(Kirigami.Theme.highlightedTextColor.r,
+                                                          Kirigami.Theme.highlightedTextColor.g,
+                                                          Kirigami.Theme.highlightedTextColor.b, 0.5)
                                     radius: height / 2
                                     implicitWidth: Math.max(customUnreadText.implicitWidth + 10, 20)
                                     implicitHeight: 18
@@ -1316,7 +1351,10 @@ Kirigami.ApplicationWindow {
                                         id: customUnreadText
                                         anchors.centerIn: parent
                                         text: modelData.unread_count
-                                        color: Kirigami.Theme.highlightedTextColor
+                                        color: (customFolderItem.hasNewMail || customFolderItem.highlighted)
+                                               ? Kirigami.Theme.highlightedTextColor
+                                               : Kirigami.Theme.textColor
+                                        opacity: customFolderItem.hasNewMail ? 1.0 : 0.85
                                         font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
                                         font.bold: true
                                     }

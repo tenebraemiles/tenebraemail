@@ -14,7 +14,7 @@ use crate::models::{
     AuthMethod, CacheStats, Contact, DraftAttachment, DraftMessage, EmailAddress, Folder,
     FolderRole, IncomingProtocol, LayoutMode, MessageDetail, MessageEnvelope, MessageFlags,
     OAuthProviderDescriptor, OAuthTokenBundle, ProviderSettings, ReaderBackground,
-    SecurityMetadata, ThemeDefinition,
+    SecurityMetadata, SyncReport, ThemeDefinition,
 };
 use crate::protocols::{autoconfig, imap, jmap, oauth2, pop3, smtp};
 use crate::sanitize::{sanitize_attachment_filename, sanitize_email_html};
@@ -485,10 +485,11 @@ impl MailService {
     }
 
     /// Synchronizes folders and messages for an account across IMAP, POP3, or JMAP.
-    /// Returns the number of newly fetched messages.
-    pub async fn sync_account(&self, account_id: &str, max_fetch: usize) -> Result<usize> {
+    /// Returns a `SyncReport` describing newly cached messages and genuinely new,
+    /// unread, notifiable mail (excluding Spam/Trash/Sent/Drafts and previously notified items).
+    pub async fn sync_account(&self, account_id: &str, max_fetch: usize) -> Result<SyncReport> {
         if account_id == LOCAL_WELCOME_ACCOUNT_ID {
-            return Ok(0);
+            return Ok(SyncReport::default());
         }
         let cfg = self.config_snapshot();
         let account = cfg
@@ -501,9 +502,7 @@ impl MailService {
         let cache_atts = cfg.cache.cache_attachments;
         let max_att_bytes = cfg.cache.max_single_attachment_mb * 1024 * 1024;
 
-        let mut fetched_count = 0usize;
-
-        match account.incoming_protocol {
+        let report = match account.incoming_protocol {
             IncomingProtocol::Imap => {
                 let (remote_folders, msgs, status_counts) = imap::sync_account_single_session(
                     &account,
@@ -519,15 +518,20 @@ impl MailService {
                 .await?;
                 let cache_w = cache.clone();
                 let acct_id_w = account.id.clone();
-                let inserted = tokio::task::spawn_blocking(move || -> Result<usize> {
+                let rep = tokio::task::spawn_blocking(move || -> Result<SyncReport> {
                     cache_w.sync_remote_folder_list(&acct_id_w, &remote_folders)?;
-                    let n = cache_w.upsert_messages_batch(&msgs, cache_atts, max_att_bytes)?;
+                    let rep = cache_w.upsert_synced_messages(
+                        &acct_id_w,
+                        &msgs,
+                        cache_atts,
+                        max_att_bytes,
+                        true,
+                    )?;
                     cache_w.set_folder_counts_batch(&status_counts)?;
-                    Ok(n)
+                    Ok(rep)
                 })
                 .await
                 .map_err(|e| MailError::Cache(format!("Cache write task failed: {e}")))??;
-                fetched_count += inserted;
                 // For IMAP accounts hosted on a JMAP-capable provider (e.g. Fastmail custom domains),
                 // automatically discover sending identities / aliases via JMAP Identity/get.
                 if let Some(jmap_url) = Self::static_jmap_url_for_account(&account) {
@@ -555,6 +559,7 @@ impl MailService {
                         }
                     }
                 }
+                rep
             }
             IncomingProtocol::Pop3 => {
                 let folders = cache.ensure_default_folders(&account.id)?;
@@ -576,17 +581,21 @@ impl MailService {
                 let (uidls, parsed_msgs): (Vec<String>, Vec<_>) = fetched.into_iter().unzip();
                 let cache_w = cache.clone();
                 let acct_id_w = account.id.clone();
-                let inserted = tokio::task::spawn_blocking(move || -> Result<usize> {
-                    let n =
-                        cache_w.upsert_messages_batch(&parsed_msgs, cache_atts, max_att_bytes)?;
+                tokio::task::spawn_blocking(move || -> Result<SyncReport> {
+                    let rep = cache_w.upsert_synced_messages(
+                        &acct_id_w,
+                        &parsed_msgs,
+                        cache_atts,
+                        max_att_bytes,
+                        true,
+                    )?;
                     for uidl in uidls {
                         cache_w.mark_pop3_uidl_seen(&acct_id_w, &uidl)?;
                     }
-                    Ok(n)
+                    Ok(rep)
                 })
                 .await
-                .map_err(|e| MailError::Cache(format!("Cache write task failed: {e}")))??;
-                fetched_count += inserted;
+                .map_err(|e| MailError::Cache(format!("Cache write task failed: {e}")))??
             }
             IncomingProtocol::Jmap => {
                 let (remote_folders, remote_aliases, all_msgs, status_counts) =
@@ -597,19 +606,24 @@ impl MailService {
                 }
                 let cache_w = cache.clone();
                 let acct_id_w = account.id.clone();
-                let inserted = tokio::task::spawn_blocking(move || -> Result<usize> {
+                tokio::task::spawn_blocking(move || -> Result<SyncReport> {
                     cache_w.sync_remote_folder_list(&acct_id_w, &remote_folders)?;
-                    let n = cache_w.upsert_messages_batch(&all_msgs, cache_atts, max_att_bytes)?;
+                    let rep = cache_w.upsert_synced_messages(
+                        &acct_id_w,
+                        &all_msgs,
+                        cache_atts,
+                        max_att_bytes,
+                        true,
+                    )?;
                     cache_w.set_folder_counts_batch(&status_counts)?;
-                    Ok(n)
+                    Ok(rep)
                 })
                 .await
-                .map_err(|e| MailError::Cache(format!("Cache write task failed: {e}")))??;
-                fetched_count += inserted;
+                .map_err(|e| MailError::Cache(format!("Cache write task failed: {e}")))??
             }
-        }
+        };
 
-        Ok(fetched_count)
+        Ok(report)
     }
 
     /// Synchronizes a specific folder on demand (e.g. when opening Spam, Trash, Archive, or a custom label).

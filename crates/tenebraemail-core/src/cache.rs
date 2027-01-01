@@ -3,7 +3,7 @@ use crate::crypto::{VaultCipher, CIPHER_NAME};
 use crate::error::{MailError, Result};
 use crate::models::{
     AttachmentData, AttachmentMeta, CacheStats, Contact, DraftMessage, Folder, FolderRole,
-    MessageEnvelope, MessageFlags,
+    MessageEnvelope, MessageFlags, SyncReport,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -159,8 +159,51 @@ impl EncryptedCache {
                 uidl_hash TEXT NOT NULL,
                 fetched_at INTEGER NOT NULL,
                 PRIMARY KEY(account_id, uidl_hash)
-            );",
+            );
+
+            CREATE TABLE IF NOT EXISTS notified_messages (
+                account_id TEXT NOT NULL,
+                dedup_key TEXT NOT NULL,
+                notified_at INTEGER NOT NULL,
+                PRIMARY KEY(account_id, dedup_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_notified_account ON notified_messages(account_id);",
         )?;
+
+        // One-time upgrade seed: mark any pre-existing cached messages as already notified so
+        // upgrading from earlier versions never triggers a duplicate notification burst.
+        let seeded: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT value FROM cache_meta WHERE key = 'notified_messages_seeded_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if seeded.is_none() {
+            let now = Utc::now().timestamp();
+            conn.execute(
+                "INSERT OR IGNORE INTO notified_messages (account_id, dedup_key, notified_at)
+                 SELECT account_id, COALESCE(message_id_hash, id), ?1 FROM messages",
+                params![now],
+            )?;
+            let mut acct_stmt =
+                conn.prepare("SELECT DISTINCT account_id FROM messages")?;
+            let existing_accts: Vec<String> = acct_stmt
+                .query_map([], |row| row.get(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            for acct_id in existing_accts {
+                let init_key = format!("account_initial_sync_done:{acct_id}");
+                conn.execute(
+                    "INSERT OR IGNORE INTO cache_meta (key, value) VALUES (?1, ?2)",
+                    params![init_key, b"1".as_slice()],
+                )?;
+            }
+            conn.execute(
+                "INSERT OR IGNORE INTO cache_meta (key, value) VALUES ('notified_messages_seeded_v1', ?1)",
+                params![b"1".as_slice()],
+            )?;
+        }
         Ok(())
     }
 
@@ -381,6 +424,7 @@ impl EncryptedCache {
                 unread_count: 0,
                 total_count: 0,
                 uid_validity: None,
+                has_new_messages: false,
             };
             self.upsert_folder(&folder)?;
         }
@@ -524,14 +568,50 @@ impl EncryptedCache {
     /// Batch-upserts synced messages, attachments, and contacts in ONE SQLite transaction
     /// (pre-encrypting all payloads outside the write lock) and enforces the cache size limit
     /// once at the end. Eliminates write-lock churn during background mail sync.
+    ///
+    /// Returns the number of newly inserted messages (excluding updates to already-cached rows).
     pub fn upsert_messages_batch(
         &self,
         items: &[crate::mime::ParsedEmail],
         cache_attachment_blobs: bool,
         max_single_attachment_bytes: u64,
     ) -> Result<usize> {
+        let acct = items
+            .first()
+            .map(|i| i.envelope.account_id.as_str())
+            .unwrap_or("");
+        let report = self.upsert_synced_messages(
+            acct,
+            items,
+            cache_attachment_blobs,
+            max_single_attachment_bytes,
+            false,
+        )?;
+        Ok(report.newly_cached_count)
+    }
+
+    /// Batch-upserts synced messages for `account_id` in ONE SQLite transaction and—when
+    /// `evaluate_notifications` is true—computes a `SyncReport` tracking genuinely new,
+    /// unread, notifiable messages (sent at most once per unique message across restarts
+    /// and cache evictions, excluding Spam/Junk, Trash, Sent, and Drafts).
+    pub fn upsert_synced_messages(
+        &self,
+        account_id: &str,
+        items: &[crate::mime::ParsedEmail],
+        cache_attachment_blobs: bool,
+        max_single_attachment_bytes: u64,
+        evaluate_notifications: bool,
+    ) -> Result<SyncReport> {
         if items.is_empty() {
-            return Ok(0);
+            if evaluate_notifications && !account_id.is_empty() {
+                let conn = self.lock_conn()?;
+                let init_key = format!("account_initial_sync_done:{account_id}");
+                conn.execute(
+                    "INSERT OR IGNORE INTO cache_meta (key, value) VALUES (?1, ?2)",
+                    params![init_key, b"1".as_slice()],
+                )?;
+            }
+            return Ok(SyncReport::default());
         }
         let now_dt = Utc::now();
         let now = now_dt.timestamp();
@@ -633,12 +713,95 @@ impl EncryptedCache {
 
         let mut touched_folders: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        let mut report = SyncReport::default();
 
         {
             let mut conn = self.lock_conn()?;
             let tx = conn.transaction()?;
 
+            // Load folder roles & notification eligibility for this account so Spam/Trash/Sent/Drafts
+            // are strictly excluded from notifications and Inbox/Custom take priority over Archive.
+            let mut folder_info: std::collections::HashMap<String, (FolderRole, bool)> =
+                std::collections::HashMap::new();
+            if !account_id.is_empty() {
+                let mut fstmt =
+                    tx.prepare("SELECT id, enc_meta FROM folders WHERE account_id = ?1")?;
+                let rows = fstmt.query_map(params![account_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })?;
+                for row in rows {
+                    if let Ok((fid, enc_meta)) = row {
+                        let aad = format!("v1:{account_id}:folder:{fid}");
+                        if let Ok(pt) = self.cipher.decrypt(&enc_meta, aad.as_bytes()) {
+                            if let Ok(folder) = serde_json::from_slice::<Folder>(&pt) {
+                                folder_info.insert(fid, (folder.role, folder.allows_notifications()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let init_key = format!("account_initial_sync_done:{account_id}");
+            let is_initial_sync = if evaluate_notifications && !account_id.is_empty() {
+                let already_initialized = tx
+                    .query_row(
+                        "SELECT 1 FROM cache_meta WHERE key = ?1",
+                        params![&init_key],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if already_initialized {
+                    false
+                } else {
+                    let has_existing_msg = tx
+                        .query_row(
+                            "SELECT 1 FROM messages WHERE account_id = ?1 LIMIT 1",
+                            params![account_id],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some();
+                    !has_existing_msg
+                }
+            } else {
+                false
+            };
+
+            // Process Inbox and Custom folders before Archive/All Mail/Junk/Trash so cross-folder
+            // copies (e.g. Gmail Inbox + [Gmail]/All Mail) attribute new-mail highlights to Inbox.
+            let mut order: Vec<usize> = (0..prepared.len()).collect();
+            order.sort_by_key(|&idx| {
+                let role = folder_info
+                    .get(&prepared[idx].env.folder_id)
+                    .map(|(r, _)| *r)
+                    .unwrap_or(FolderRole::Custom);
+                match role {
+                    FolderRole::Inbox => 0u8,
+                    FolderRole::Custom => 1,
+                    FolderRole::Important | FolderRole::Starred => 2,
+                    FolderRole::Archive => 3,
+                    FolderRole::Sent | FolderRole::Drafts => 4,
+                    FolderRole::Junk | FolderRole::Trash => 5,
+                }
+            });
+
+            let mut folders_with_new_set: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut newly_notified_this_sync: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut latest_notifiable_ts: Option<i64> = None;
+
             {
+                let mut msg_exists_stmt =
+                    tx.prepare("SELECT 1 FROM messages WHERE id = ?1")?;
+                let mut notif_exists_stmt = tx.prepare(
+                    "SELECT 1 FROM notified_messages WHERE account_id = ?1 AND dedup_key = ?2",
+                )?;
+                let mut notif_insert_stmt = tx.prepare(
+                    "INSERT OR IGNORE INTO notified_messages (account_id, dedup_key, notified_at)
+                     VALUES (?1, ?2, ?3)",
+                )?;
                 let mut msg_stmt = tx.prepare(
                     "INSERT INTO messages (
                         id, account_id, folder_id, remote_uid, message_id_hash, date_ts,
@@ -672,7 +835,13 @@ impl EncryptedCache {
                         last_accessed_at = excluded.last_accessed_at",
                 )?;
 
-                for p in &prepared {
+                for idx in order {
+                    let p = &prepared[idx];
+                    let existed_in_messages = msg_exists_stmt
+                        .query_row(params![&p.env.id], |_| Ok(()))
+                        .optional()?
+                        .is_some();
+
                     msg_stmt.execute(params![
                         p.env.id,
                         p.env.account_id,
@@ -707,7 +876,74 @@ impl EncryptedCache {
                         ])?;
                     }
                     touched_folders.insert(p.env.folder_id.clone());
+
+                    if !existed_in_messages {
+                        report.newly_cached_count += 1;
+                    }
+
+                    let dedup_key = p.msg_id_hash.as_deref().unwrap_or(&p.env.id);
+                    let (folder_role, allows_notif) = folder_info
+                        .get(&p.env.folder_id)
+                        .copied()
+                        .unwrap_or((FolderRole::Custom, true));
+                    let already_notified = notif_exists_stmt
+                        .query_row(params![&p.env.account_id, dedup_key], |_| Ok(()))
+                        .optional()?
+                        .is_some();
+
+                    if evaluate_notifications
+                        && !is_initial_sync
+                        && !existed_in_messages
+                        && !p.env.flags.seen
+                        && allows_notif
+                    {
+                        if !already_notified {
+                            report.new_notifiable_count += 1;
+                            newly_notified_this_sync.insert(dedup_key.to_string());
+                            if folders_with_new_set.insert(p.env.folder_id.clone()) {
+                                report.folders_with_new_mail.push(p.env.folder_id.clone());
+                            }
+                            let ts = p.env.date.timestamp();
+                            if latest_notifiable_ts.map_or(true, |prev| ts >= prev) {
+                                latest_notifiable_ts = Some(ts);
+                                report.latest_notifiable_sender = p.env.from.first().map(|a| {
+                                    a.name
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(a.address.as_str())
+                                        .to_string()
+                                });
+                                let subj = p.env.subject.trim();
+                                report.latest_notifiable_subject = Some(if subj.is_empty() {
+                                    "(No subject)".to_string()
+                                } else {
+                                    subj.to_string()
+                                });
+                            }
+                        } else if newly_notified_this_sync.contains(dedup_key)
+                            && folder_role != FolderRole::Archive
+                        {
+                            // Same brand-new email also landed in a second non-Archive folder
+                            // (e.g. a custom label/filter) in this sync — highlight that folder
+                            // too without double-counting the notification.
+                            if folders_with_new_set.insert(p.env.folder_id.clone()) {
+                                report.folders_with_new_mail.push(p.env.folder_id.clone());
+                            }
+                        }
+                    }
+
+                    // Mark as seen by the notification tracker so it will never notify again
+                    // on subsequent syncs, app restarts, or after cache eviction.
+                    notif_insert_stmt.execute(params![&p.env.account_id, dedup_key, now])?;
                 }
+            }
+
+            if evaluate_notifications && !account_id.is_empty() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO cache_meta (key, value) VALUES (?1, ?2)",
+                    params![&init_key, b"1".as_slice()],
+                )?;
             }
 
             for fid in &touched_folders {
@@ -769,7 +1005,7 @@ impl EncryptedCache {
         }
 
         self.enforce_size_limit()?;
-        Ok(prepared.len())
+        Ok(report)
     }
 
     pub fn list_messages(
@@ -1334,6 +1570,15 @@ impl EncryptedCache {
         tx.execute(
             "DELETE FROM pop3_seen_uids WHERE account_id = ?1",
             params![account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM notified_messages WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        let init_key = format!("account_initial_sync_done:{account_id}");
+        tx.execute(
+            "DELETE FROM cache_meta WHERE key = ?1",
+            params![init_key],
         )?;
         tx.commit()?;
         Ok(())
@@ -2241,6 +2486,7 @@ mod tests {
             unread_count: 0,
             total_count: 0,
             uid_validity: None,
+            has_new_messages: false,
         };
         let all_mail = Folder {
             id: "acct1:[Gmail]/All Mail".into(),
@@ -2256,6 +2502,7 @@ mod tests {
             unread_count: 0,
             total_count: 0,
             uid_validity: None,
+            has_new_messages: false,
         };
         cache.upsert_folder(&inbox).unwrap();
         cache.upsert_folder(&all_mail).unwrap();
@@ -2329,6 +2576,7 @@ mod tests {
             unread_count: 0,
             total_count: 0,
             uid_validity: None,
+            has_new_messages: false,
         };
         cache.upsert_folder(&trash).unwrap();
         let mut t1 = sample_envelope("trash-1", "Trash Msg 1", 0);
@@ -2481,5 +2729,98 @@ mod tests {
         assert_eq!(cache.lowest_numeric_uid("acct1", "acct1:INBOX").unwrap(), Some(120));
         assert_eq!(cache.highest_numeric_uid("acct1", "acct1:INBOX").unwrap(), 500);
         assert_eq!(cache.count_folder_messages("acct1", "acct1:INBOX").unwrap(), 12);
+    }
+
+    #[test]
+    fn notifications_fire_once_exclude_spam_trash_and_deduplicate_gmail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cipher = VaultCipher::generate_random();
+        let cache = EncryptedCache::open(tmp.path(), cipher, 64).unwrap();
+        cache.ensure_default_folders("acct1").unwrap();
+
+        let mk_parsed = |id: &str, folder_id: &str, msg_id_hdr: Option<&str>, seen: bool, subj: &str| {
+            let mut env = sample_envelope(id, subj, 0);
+            env.folder_id = folder_id.into();
+            env.message_id_header = msg_id_hdr.map(str::to_string);
+            env.flags.seen = seen;
+            crate::mime::ParsedEmail {
+                envelope: env,
+                body: CachedBodyPayload {
+                    text_body: Some(format!("Body for {subj}")),
+                    raw_html_body: None,
+                },
+                attachments: Vec::new(),
+            }
+        };
+
+        // 1. Initial baseline sync of historical unread mail should not spam desktop notifications.
+        let initial = vec![mk_parsed(
+            "init-1",
+            "acct1:INBOX",
+            Some("<init-1@example.com>"),
+            false,
+            "Old Welcome",
+        )];
+        let rep0 = cache
+            .upsert_synced_messages("acct1", &initial, true, 1024 * 1024, true)
+            .unwrap();
+        assert_eq!(rep0.newly_cached_count, 1);
+        assert_eq!(rep0.new_notifiable_count, 0);
+        assert!(rep0.folders_with_new_mail.is_empty());
+
+        // 2. Subsequent sync brings:
+        //    - same old message (JMAP-style re-fetch)
+        //    - 1 new unread email in Inbox + duplicate copy in Archive (Gmail All Mail)
+        //    - 1 new unread email in Junk (Spam)
+        //    - 1 new unread email in Trash
+        //    - 1 new ALREADY-READ email in Inbox
+        //    Only the 1 new unread Inbox email should notify, and only Inbox gets highlighted!
+        let sync1 = vec![
+            mk_parsed("init-1", "acct1:INBOX", Some("<init-1@example.com>"), false, "Old Welcome"),
+            mk_parsed("arch-dup", "acct1:Archive", Some("<fresh-1@example.com>"), false, "Fresh Invoice"),
+            mk_parsed("inbox-new", "acct1:INBOX", Some("<fresh-1@example.com>"), false, "Fresh Invoice"),
+            mk_parsed("spam-new", "acct1:Junk", Some("<spam-1@example.com>"), false, "Buy Now!"),
+            mk_parsed("trash-new", "acct1:Trash", Some("<trash-1@example.com>"), false, "Deleted Promo"),
+            mk_parsed("read-new", "acct1:INBOX", Some("<read-1@example.com>"), true, "Read on Phone"),
+        ];
+        let rep1 = cache
+            .upsert_synced_messages("acct1", &sync1, true, 1024 * 1024, true)
+            .unwrap();
+        assert_eq!(rep1.newly_cached_count, 5);
+        assert_eq!(rep1.new_notifiable_count, 1);
+        assert_eq!(rep1.folders_with_new_mail, vec!["acct1:INBOX".to_string()]);
+        assert_eq!(rep1.latest_notifiable_subject.as_deref(), Some("Fresh Invoice"));
+
+        // 3. Re-syncing the exact same batch emits ZERO notifications!
+        let rep2 = cache
+            .upsert_synced_messages("acct1", &sync1, true, 1024 * 1024, true)
+            .unwrap();
+        assert_eq!(rep2.newly_cached_count, 0);
+        assert_eq!(rep2.new_notifiable_count, 0);
+        assert!(rep2.folders_with_new_mail.is_empty());
+
+        // 4. Clearing the mail cache and re-syncing still remembers previously notified messages!
+        cache.clear_mail_cache().unwrap();
+        let rep3 = cache
+            .upsert_synced_messages("acct1", &sync1, true, 1024 * 1024, true)
+            .unwrap();
+        assert_eq!(rep3.newly_cached_count, 6);
+        assert_eq!(rep3.new_notifiable_count, 0);
+        assert!(rep3.folders_with_new_mail.is_empty());
+
+        // 5. A genuinely brand-new unread message arrives later -> notifies once!
+        let sync2 = vec![mk_parsed(
+            "inbox-new-2",
+            "acct1:INBOX",
+            Some("<fresh-2@example.com>"),
+            false,
+            "Second New Email",
+        )];
+        let rep4 = cache
+            .upsert_synced_messages("acct1", &sync2, true, 1024 * 1024, true)
+            .unwrap();
+        assert_eq!(rep4.newly_cached_count, 1);
+        assert_eq!(rep4.new_notifiable_count, 1);
+        assert_eq!(rep4.folders_with_new_mail, vec!["acct1:INBOX".to_string()]);
     }
 }

@@ -703,6 +703,7 @@ pub struct MailControllerRust {
     runtime: Arc<tokio::runtime::Runtime>,
     web_auth_abort: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     action_queue: Arc<Mutex<ActionQueueState>>,
+    folders_with_new_mail: Arc<Mutex<HashSet<String>>>,
     remote_images_allowed_for_message: Option<String>,
     view_reload_gen: Arc<AtomicU64>,
     loaded_message_limit: u32,
@@ -795,6 +796,7 @@ impl Default for MailControllerRust {
             runtime,
             web_auth_abort: Arc::new(Mutex::new(None)),
             action_queue: Arc::new(Mutex::new(ActionQueueState::default())),
+            folders_with_new_mail: Arc::new(Mutex::new(HashSet::new())),
             remote_images_allowed_for_message: None,
             view_reload_gen: Arc::new(AtomicU64::new(0)),
             loaded_message_limit: 100,
@@ -933,6 +935,17 @@ fn apply_pending_folder_deltas(folders: &mut [Folder], snap: &PendingOverlaySnap
                 .min(next_total as i64) as u32;
             f.total_count = next_total;
             f.unread_count = next_unread;
+        }
+    }
+}
+
+fn apply_new_mail_flags(folders: &mut [Folder], new_mail: &mut HashSet<String>) {
+    for f in folders.iter_mut() {
+        if f.unread_count == 0 || !f.allows_notifications() {
+            new_mail.remove(&f.id);
+            f.has_new_messages = false;
+        } else {
+            f.has_new_messages = new_mail.contains(&f.id);
         }
     }
 }
@@ -1243,6 +1256,14 @@ impl qobject::MailController {
                     .unwrap_or_else(|e| e.into_inner())
                     .snapshot();
                 apply_pending_folder_deltas(&mut folders, &snap);
+                {
+                    let mut new_mail = self
+                        .rust()
+                        .folders_with_new_mail
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    apply_new_mail_flags(&mut folders, &mut new_mail);
+                }
 
                 if let Ok(j) = serde_json::to_string(&folders) {
                     self.as_mut().set_folders_json(QString::from(j.as_str()));
@@ -1258,6 +1279,40 @@ impl qobject::MailController {
             Err(e) => {
                 self.as_mut()
                     .set_error_message(QString::from(e.to_string().as_str()));
+            }
+        }
+    }
+
+    /// Clears the "new mail" highlight on `folder_id` (e.g. when the user visits or interacts
+    /// with it) and immediately updates `folders_json` in place without reloading messages.
+    fn clear_folder_new_mail(mut self: Pin<&mut Self>, folder_id: &str) {
+        if folder_id.is_empty() {
+            return;
+        }
+        let removed = {
+            let mut set = self
+                .rust()
+                .folders_with_new_mail
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            set.remove(folder_id)
+        };
+        if !removed {
+            return;
+        }
+        let current_json = self.folders_json().to_string();
+        if let Ok(mut folders) = serde_json::from_str::<Vec<Folder>>(&current_json) {
+            let mut changed = false;
+            for f in folders.iter_mut() {
+                if f.id == folder_id && f.has_new_messages {
+                    f.has_new_messages = false;
+                    changed = true;
+                }
+            }
+            if changed {
+                if let Ok(j) = serde_json::to_string(&folders) {
+                    self.as_mut().set_folders_json(QString::from(j.as_str()));
+                }
             }
         }
     }
@@ -1462,6 +1517,7 @@ impl qobject::MailController {
         let svc = self.rust().service.clone();
         let rt = self.rust().runtime.clone();
         let queue = self.rust().action_queue.clone();
+        let new_mail_folders = self.rust().folders_with_new_mail.clone();
         let reload_gen = self.rust().view_reload_gen.clone();
         let qt_thread = self.qt_thread();
 
@@ -1512,6 +1568,11 @@ impl qobject::MailController {
                 } else {
                     None
                 };
+
+                {
+                    let mut nm = new_mail_folders.lock().unwrap_or_else(|e| e.into_inner());
+                    apply_new_mail_flags(&mut folders, &mut nm);
+                }
 
                 let folders_json = serde_json::to_string(&folders).unwrap_or_else(|_| "[]".into());
                 let msgs_json = serde_json::to_string(&msgs).unwrap_or_else(|_| "[]".into());
@@ -1594,8 +1655,13 @@ impl qobject::MailController {
     pub fn select_folder(mut self: Pin<&mut Self>, folder_id: QString) {
         let acct = self.selected_account_id().to_string();
         let fld = folder_id.to_string();
+        let prev_fld = self.selected_folder_id().to_string();
         let req_gen = self.rust().view_reload_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        if fld != self.selected_folder_id().to_string() {
+        if !prev_fld.is_empty() && prev_fld != fld {
+            self.as_mut().clear_folder_new_mail(&prev_fld);
+        }
+        self.as_mut().clear_folder_new_mail(&fld);
+        if fld != prev_fld {
             self.as_mut().rust_mut().remote_images_allowed_for_message = None;
         }
         self.as_mut().rust_mut().loaded_message_limit = INITIAL_MESSAGE_PAGE_SIZE;
@@ -1774,6 +1840,8 @@ impl qobject::MailController {
         message_id: QString,
         allow_remote_images: bool,
     ) {
+        let cur_fld = self.selected_folder_id().to_string();
+        self.as_mut().clear_folder_new_mail(&cur_fld);
         let mid = message_id.to_string();
         if !allow_remote_images
             && mid == self.selected_message_id().to_string()
@@ -1951,22 +2019,40 @@ impl qobject::MailController {
             tracing::info!("Starting sync for account {acct} (silent={silent})");
             let res = svc.sync_account(&acct, 50).await;
             match &res {
-                Ok(n) => tracing::info!("Account {acct} sync completed: {n} messages"),
+                Ok(rep) => tracing::info!(
+                    "Account {acct} sync completed: {} newly cached, {} new notifiable",
+                    rep.newly_cached_count,
+                    rep.new_notifiable_count
+                ),
                 Err(e) => tracing::error!("Account {acct} sync failed: {e}"),
             }
             let synced_acct = acct.clone();
             let _ = qt_thread.queue(move |mut qobj| {
                 qobj.as_mut().set_is_syncing(false);
                 match res {
-                    Ok(count) => {
+                    Ok(report) => {
+                        if !report.folders_with_new_mail.is_empty() {
+                            let mut nm = qobj
+                                .rust()
+                                .folders_with_new_mail
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            for fid in &report.folders_with_new_mail {
+                                nm.insert(fid.clone());
+                            }
+                        }
+
                         let should_notify = qobj
                             .rust()
                             .service
                             .should_notify_for_account(&synced_acct);
-                        let msg = if count == 0 {
-                            "Mailbox is up to date".to_string()
-                        } else {
-                            let m = format!("Synced {count} new message(s)");
+                        let new_notif = report.new_notifiable_count;
+                        let msg = if new_notif > 0 {
+                            let m = if new_notif == 1 {
+                                "1 new message".to_string()
+                            } else {
+                                format!("{new_notif} new messages")
+                            };
                             if should_notify {
                                 let acct_label = qobj
                                     .rust()
@@ -1984,11 +2070,30 @@ impl qobject::MailController {
                                     Some(name) => format!("TenebraeMail — {name}"),
                                     None => "TenebraeMail — New Mail".to_string(),
                                 };
-                                notify_kde(&title, &m);
+                                let notif_body = match (
+                                    new_notif,
+                                    report.latest_notifiable_sender.as_deref(),
+                                    report.latest_notifiable_subject.as_deref(),
+                                ) {
+                                    (1, Some(sender), Some(subj)) => {
+                                        format!("{sender}\n{subj}")
+                                    }
+                                    (1, Some(sender), None) => format!("New message from {sender}"),
+                                    (n, Some(sender), Some(subj)) if n > 1 => {
+                                        format!("{n} new messages — {sender}: {subj}")
+                                    }
+                                    _ => m.clone(),
+                                };
+                                notify_kde(&title, &notif_body);
                             }
                             m
+                        } else if report.newly_cached_count > 0 {
+                            format!("Synced {} message(s)", report.newly_cached_count)
+                        } else {
+                            "Mailbox is up to date".to_string()
                         };
-                        if !silent || (count > 0 && should_notify) {
+
+                        if !silent || (new_notif > 0 && should_notify) {
                             qobj.as_mut().set_status_message(QString::from(msg.as_str()));
                             qobj.as_mut()
                                 .toast_message(QString::from(msg.as_str()), false);
@@ -2125,6 +2230,8 @@ impl qobject::MailController {
     }
 
     pub fn toggle_read(mut self: Pin<&mut Self>, message_id: QString) {
+        let cur_fld = self.selected_folder_id().to_string();
+        self.as_mut().clear_folder_new_mail(&cur_fld);
         let mid = message_id.to_string();
         self.as_mut().mutate_flag(&mid, |f| f.seen = !f.seen, |f, subj| {
             if f.seen {
@@ -2206,6 +2313,8 @@ impl qobject::MailController {
     }
 
     pub fn delete_message(mut self: Pin<&mut Self>, message_id: QString) {
+        let cur_fld = self.selected_folder_id().to_string();
+        self.as_mut().clear_folder_new_mail(&cur_fld);
         let mid = message_id.to_string();
         if mid.is_empty() {
             return;
@@ -2245,6 +2354,8 @@ impl qobject::MailController {
     /// Enqueues deletions for multiple selected messages in ONE fast O(1) UI pass
     /// (zero body decryption, single batch remote command, single UI refresh).
     pub fn delete_messages_json(mut self: Pin<&mut Self>, message_ids_json: QString) {
+        let cur_fld = self.selected_folder_id().to_string();
+        self.as_mut().clear_folder_new_mail(&cur_fld);
         let Ok(ids) = serde_json::from_str::<Vec<String>>(&message_ids_json.to_string()) else {
             return;
         };
@@ -2301,6 +2412,8 @@ impl qobject::MailController {
         message_ids_json: QString,
         target_folder_id: QString,
     ) {
+        let cur_fld = self.selected_folder_id().to_string();
+        self.as_mut().clear_folder_new_mail(&cur_fld);
         let target_id = target_folder_id.to_string();
         if target_id.is_empty() {
             return;
@@ -2435,6 +2548,8 @@ impl qobject::MailController {
         message_ids_json: QString,
         seen: bool,
     ) {
+        let cur_fld = self.selected_folder_id().to_string();
+        self.as_mut().clear_folder_new_mail(&cur_fld);
         let Ok(ids) = serde_json::from_str::<Vec<String>>(&message_ids_json.to_string()) else {
             return;
         };
