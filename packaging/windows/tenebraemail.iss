@@ -1,6 +1,6 @@
 ; Inno Setup script for the Windows 11 installer. Built by scripts/package-windows.ps1, which
 ; passes the version and the folder with the deployed application:
-;     ISCC /DAppVersion=0.4.2 /DDistDir=..\..\target\dist\tenebraemail /O<output> tenebraemail.iss
+;     ISCC /DAppVersion=0.4.3 /DDistDir=..\..\target\dist\tenebraemail /O<output> tenebraemail.iss
 ; Installs for the current user or for everyone (the installer asks), adds a Start menu entry,
 ; and registers the AppUserModelId so Windows notifications show the app's name and icon.
 
