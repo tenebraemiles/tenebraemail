@@ -12,7 +12,8 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +37,7 @@ impl JmapAuth {
     }
 }
 
+#[derive(Clone)]
 struct JmapSessionInfo {
     api_url: String,
     mail_account_id: String,
@@ -43,13 +45,47 @@ struct JmapSessionInfo {
     auth: JmapAuth,
 }
 
+static STRICT_JMAP_CLIENT: OnceLock<std::result::Result<Client, String>> = OnceLock::new();
+static INSECURE_JMAP_CLIENT: OnceLock<std::result::Result<Client, String>> = OnceLock::new();
+static JMAP_SESSION_CACHE: OnceLock<Mutex<HashMap<String, (Instant, JmapSessionInfo)>>> =
+    OnceLock::new();
+
+const JMAP_SESSION_TTL: Duration = Duration::from_secs(600);
+
 fn build_http_client(strict_tls: bool) -> Result<Client> {
-    Client::builder()
-        .timeout(Duration::from_secs(25))
-        .danger_accept_invalid_certs(!strict_tls)
-        .user_agent("TenebraeMail/0.3")
-        .build()
-        .map_err(|e| MailError::Jmap(format!("Failed to build HTTP client: {e}")))
+    let slot = if strict_tls {
+        &STRICT_JMAP_CLIENT
+    } else {
+        &INSECURE_JMAP_CLIENT
+    };
+    let cached = slot.get_or_init(|| {
+        Client::builder()
+            .timeout(Duration::from_secs(25))
+            .pool_max_idle_per_host(6)
+            .danger_accept_invalid_certs(!strict_tls)
+            .user_agent("TenebraeMail/0.4")
+            .build()
+            .map_err(|e| format!("Failed to build HTTP client: {e}"))
+    });
+    cached.clone().map_err(MailError::Jmap)
+}
+
+fn validate_jmap_https_url(raw: &str, label: &str) -> Result<String> {
+    let parsed = url::Url::parse(raw.trim())
+        .map_err(|e| MailError::Jmap(format!("Invalid {label} URL: {e}")))?;
+    let scheme = parsed.scheme();
+    #[cfg(not(test))]
+    let allowed = scheme == "https";
+    #[cfg(test)]
+    let allowed = scheme == "https"
+        || (scheme == "http"
+            && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1")));
+    if !allowed {
+        return Err(MailError::Jmap(format!(
+            "{label} URL must use HTTPS (got '{scheme}://')"
+        )));
+    }
+    Ok(parsed.to_string())
 }
 
 pub(crate) fn session_url(account: &AccountConfig) -> String {
@@ -115,7 +151,17 @@ async fn discover_session(
     account: &AccountConfig,
     token: &str,
 ) -> Result<JmapSessionInfo> {
-    let url = session_url(account);
+    let url = validate_jmap_https_url(&session_url(account), "JMAP session")?;
+    let cache_key = format!("{}|{}|{}", account.id, url, token.len());
+    let cache = JMAP_SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((ts, info)) = map.get(&cache_key) {
+            if ts.elapsed() < JMAP_SESSION_TTL {
+                return Ok(info.clone());
+            }
+        }
+    }
+
     let auths = candidate_jmap_auths(account, token);
     let mut last_status = None;
 
@@ -133,6 +179,8 @@ async fn discover_session(
                 .await
                 .map_err(|e| MailError::Jmap(format!("Invalid JMAP session JSON: {e}")))?;
 
+            let api_url = validate_jmap_https_url(&session.api_url, "JMAP API")?;
+
             let mail_account_id = session
                 .primary_accounts
                 .get("urn:ietf:params:jmap:mail")
@@ -147,12 +195,19 @@ async fn discover_session(
                 .cloned()
                 .unwrap_or_else(|| mail_account_id.clone());
 
-            return Ok(JmapSessionInfo {
-                api_url: session.api_url,
+            let info = JmapSessionInfo {
+                api_url,
                 mail_account_id,
                 submission_account_id,
                 auth,
-            });
+            };
+            if let Ok(mut map) = cache.lock() {
+                if map.len() > 32 {
+                    map.clear();
+                }
+                map.insert(cache_key, (Instant::now(), info.clone()));
+            }
+            return Ok(info);
         }
         last_status = Some(status);
         // Only retry alternate auth mode on HTTP 401/403 Unauthorized/Forbidden.
@@ -784,8 +839,15 @@ pub async fn send_email(
         }
     }
 
+    // Keep To and CC separate so BCC recipients are NEVER leaked in visible email headers.
+    // BCC recipients are passed exclusively in EmailSubmission/set.envelope.rcptTo.
     let to_json: Vec<Value> = built
-        .recipients
+        .to
+        .iter()
+        .map(|r| json!({ "name": r.name, "email": r.address }))
+        .collect();
+    let cc_json: Vec<Value> = built
+        .cc
         .iter()
         .map(|r| json!({ "name": r.name, "email": r.address }))
         .collect();
@@ -801,6 +863,20 @@ pub async fn send_email(
         sub_obj["identityId"] = json!(id_val);
     }
 
+    let mut email_obj = json!({
+        "from": [{ "name": built.from.name, "email": built.from.address }],
+        "subject": subject,
+        "keywords": { "$seen": true },
+        "bodyValues": { "body": { "value": plain_body } },
+        "textBody": [{ "partId": "body", "type": "text/plain" }]
+    });
+    if !to_json.is_empty() {
+        email_obj["to"] = json!(to_json);
+    }
+    if !cc_json.is_empty() {
+        email_obj["cc"] = json!(cc_json);
+    }
+
     let body = json!({
         "using": [
             "urn:ietf:params:jmap:core",
@@ -811,14 +887,7 @@ pub async fn send_email(
             ["Email/set", {
                 "accountId": session.mail_account_id,
                 "create": {
-                    "draft1": {
-                        "from": [{ "name": built.from.name, "email": built.from.address }],
-                        "to": to_json,
-                        "subject": subject,
-                        "keywords": { "$seen": true },
-                        "bodyValues": { "body": { "value": plain_body } },
-                        "textBody": [{ "partId": "body", "type": "text/plain" }]
-                    }
+                    "draft1": email_obj
                 }
             }, "e0"],
             ["EmailSubmission/set", {
@@ -842,6 +911,29 @@ pub async fn send_email(
             "JMAP submission returned HTTP {}",
             resp.status()
         )));
+    }
+    let resp_json: Value = resp
+        .json()
+        .await
+        .map_err(|e| MailError::Jmap(format!("Invalid JMAP submission response: {e}")))?;
+    if let Some(calls) = resp_json["methodResponses"].as_array() {
+        for call in calls {
+            let method = call[0].as_str().unwrap_or("");
+            if method == "error" {
+                let desc = call[1]["description"]
+                    .as_str()
+                    .or_else(|| call[1]["type"].as_str())
+                    .unwrap_or("unknown JMAP error");
+                return Err(MailError::Jmap(format!("JMAP send error: {desc}")));
+            }
+            if let Some(not_created) = call[1]["notCreated"].as_object() {
+                if !not_created.is_empty() {
+                    return Err(MailError::Jmap(format!(
+                        "JMAP {method} rejected message: {not_created:?}"
+                    )));
+                }
+            }
+        }
     }
     Ok(())
 }

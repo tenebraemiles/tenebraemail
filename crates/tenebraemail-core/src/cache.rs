@@ -54,7 +54,11 @@ impl EncryptedCache {
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA secure_delete = ON;
-             PRAGMA auto_vacuum = INCREMENTAL;",
+             PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16384;
+             PRAGMA journal_size_limit = 33554432;
+             PRAGMA mmap_size = 67108864;",
         )?;
 
         let read_conn = Connection::open_with_flags(
@@ -63,7 +67,10 @@ impl EncryptedCache {
         )?;
         read_conn.execute_batch(
             "PRAGMA busy_timeout = 5000;
-             PRAGMA query_only = ON;",
+             PRAGMA query_only = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -8192;
+             PRAGMA mmap_size = 67108864;",
         )?;
 
         let cache = Self {
@@ -117,6 +124,9 @@ impl EncryptedCache {
                 enc_body BLOB
             );
             CREATE INDEX IF NOT EXISTS idx_messages_folder_date ON messages(account_id, folder_id, date_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_account_date ON messages(account_id, date_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_folder_flags ON messages(folder_id, flags);
+            CREATE INDEX IF NOT EXISTS idx_messages_account_msgid ON messages(account_id, message_id_hash) WHERE message_id_hash IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_messages_lru ON messages(is_pinned ASC, last_accessed_at ASC);
             CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_remote ON messages(account_id, folder_id, remote_uid);
 
@@ -135,6 +145,7 @@ impl EncryptedCache {
                 FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_attachments_msg ON attachments(message_id);
+            CREATE INDEX IF NOT EXISTS idx_attachments_account ON attachments(account_id);
             CREATE INDEX IF NOT EXISTS idx_attachments_lru ON attachments(last_accessed_at ASC);
 
             CREATE TABLE IF NOT EXISTS drafts (
@@ -1585,7 +1596,8 @@ impl EncryptedCache {
     }
 
     /// Searches decrypted envelopes (and optionally cached bodies) in memory so no plaintext
-    /// search index ever touches disk.
+    /// search index ever touches disk. Releases the SQLite read lock before CPU-intensive
+    /// decryption so UI reads remain responsive during search.
     pub fn search_messages(
         &self,
         account_id: Option<&str>,
@@ -1593,34 +1605,61 @@ impl EncryptedCache {
         limit: usize,
     ) -> Result<Vec<MessageEnvelope>> {
         let needle = query.trim().to_ascii_lowercase();
-        if needle.is_empty() {
+        if needle.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
 
-        let conn = self.lock_read_conn()?;
-        let mut sql = String::from(
-            "SELECT id, account_id, flags, has_body_cached, is_pinned, enc_envelope, enc_body
-             FROM messages ",
-        );
-        if account_id.is_some() {
-            sql.push_str("WHERE account_id = ?1 ");
-        }
-        sql.push_str("ORDER BY date_ts DESC LIMIT 2000");
+        // Pass 1: Read only lightweight encrypted envelopes under a brief read lock.
+        let env_rows: Vec<(String, String, u32, bool, bool, Vec<u8>)> = {
+            let conn = self.lock_read_conn()?;
+            let mut sql = String::from(
+                "SELECT id, account_id, flags, has_body_cached, is_pinned, enc_envelope
+                 FROM messages ",
+            );
+            if account_id.is_some() {
+                sql.push_str("WHERE account_id = ?1 ");
+            }
+            sql.push_str("ORDER BY date_ts DESC LIMIT 2000");
 
-        let mut stmt = conn.prepare(&sql)?;
+            let mut stmt = conn.prepare(&sql)?;
+            if let Some(acct) = account_id {
+                let rows = stmt.query_map(params![acct], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u32>(2)?,
+                        r.get::<_, i32>(3)? != 0,
+                        r.get::<_, i32>(4)? != 0,
+                        r.get::<_, Vec<u8>>(5)?,
+                    ))
+                })?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            } else {
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u32>(2)?,
+                        r.get::<_, i32>(3)? != 0,
+                        r.get::<_, i32>(4)? != 0,
+                        r.get::<_, Vec<u8>>(5)?,
+                    ))
+                })?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            }
+        };
+
         let mut matches = Vec::new();
+        let mut body_candidates: Vec<MessageEnvelope> = Vec::new();
 
-        let process_row = |id: String,
-                           acct: String,
-                           flags_bits: u32,
-                           has_body: bool,
-                           is_pinned: bool,
-                           enc_env: Vec<u8>,
-                           enc_body: Option<Vec<u8>>|
-         -> Option<MessageEnvelope> {
+        for (id, acct, flags_bits, has_body, is_pinned, enc_env) in env_rows {
             let env_aad = format!("v1:{acct}:env:{id}");
-            let pt = self.cipher.decrypt(&enc_env, env_aad.as_bytes()).ok()?;
-            let mut env: MessageEnvelope = serde_json::from_slice(&pt).ok()?;
+            let Ok(pt) = self.cipher.decrypt(&enc_env, env_aad.as_bytes()) else {
+                continue;
+            };
+            let Ok(mut env) = serde_json::from_slice::<MessageEnvelope>(&pt) else {
+                continue;
+            };
             env.flags = MessageFlags::from_bitmask(flags_bits);
             env.has_body_cached = has_body;
             env.is_pinned = is_pinned;
@@ -1640,11 +1679,37 @@ impl EncryptedCache {
                     .any(|a| a.address.to_ascii_lowercase().contains(&needle));
 
             if hit_env {
-                return Some(env);
+                matches.push(env);
+                if matches.len() >= limit {
+                    return Ok(matches);
+                }
+            } else if has_body {
+                body_candidates.push(env);
             }
+        }
 
-            if let Some(blob) = enc_body {
-                let body_aad = format!("v1:{acct}:body:{id}");
+        // Pass 2: Check cached bodies in small chunks (brief lock per chunk) only if still under limit.
+        for chunk in body_candidates.chunks(64) {
+            if matches.len() >= limit {
+                break;
+            }
+            let blobs: Vec<(usize, Vec<u8>)> = {
+                let conn = self.lock_read_conn()?;
+                let mut stmt = conn.prepare("SELECT enc_body FROM messages WHERE id = ?1")?;
+                let mut out = Vec::new();
+                for (idx, env) in chunk.iter().enumerate() {
+                    if let Ok(Some(blob)) = stmt.query_row(params![env.id], |r| {
+                        r.get::<_, Option<Vec<u8>>>(0)
+                    }) {
+                        out.push((idx, blob));
+                    }
+                }
+                out
+            };
+
+            for (idx, blob) in blobs {
+                let env = &chunk[idx];
+                let body_aad = format!("v1:{}:body:{}", env.account_id, env.id);
                 if let Ok(bpt) = self.cipher.decrypt(&blob, body_aad.as_bytes()) {
                     if let Ok(payload) = serde_json::from_slice::<CachedBodyPayload>(&bpt) {
                         if payload
@@ -1653,58 +1718,15 @@ impl EncryptedCache {
                             .map(|t| t.to_ascii_lowercase().contains(&needle))
                             .unwrap_or(false)
                         {
-                            return Some(env);
+                            matches.push(env.clone());
+                            if matches.len() >= limit {
+                                break;
+                            }
                         }
                     }
                 }
             }
-            None
-        };
-
-        if let Some(acct) = account_id {
-            let rows = stmt.query_map(params![acct], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, u32>(2)?,
-                    r.get::<_, i32>(3)? != 0,
-                    r.get::<_, i32>(4)? != 0,
-                    r.get::<_, Vec<u8>>(5)?,
-                    r.get::<_, Option<Vec<u8>>>(6)?,
-                ))
-            })?;
-            for row in rows {
-                let (id, acct, flags, hb, pin, ee, eb) = row?;
-                if let Some(env) = process_row(id, acct, flags, hb, pin, ee, eb) {
-                    matches.push(env);
-                    if matches.len() >= limit {
-                        break;
-                    }
-                }
-            }
-        } else {
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, u32>(2)?,
-                    r.get::<_, i32>(3)? != 0,
-                    r.get::<_, i32>(4)? != 0,
-                    r.get::<_, Vec<u8>>(5)?,
-                    r.get::<_, Option<Vec<u8>>>(6)?,
-                ))
-            })?;
-            for row in rows {
-                let (id, acct, flags, hb, pin, ee, eb) = row?;
-                if let Some(env) = process_row(id, acct, flags, hb, pin, ee, eb) {
-                    matches.push(env);
-                    if matches.len() >= limit {
-                        break;
-                    }
-                }
-            }
         }
-
         Ok(matches)
     }
 
@@ -1915,40 +1937,32 @@ impl EncryptedCache {
     /// Returns the highest numeric IMAP UID cached in a folder (for incremental sync).
     pub fn highest_numeric_uid(&self, account_id: &str, folder_id: &str) -> Result<u32> {
         let conn = self.lock_read_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT remote_uid FROM messages WHERE account_id = ?1 AND folder_id = ?2",
+        let max_uid: Option<i64> = conn.query_row(
+            "SELECT MAX(CAST(remote_uid AS INTEGER))
+             FROM messages
+             WHERE account_id = ?1 AND folder_id = ?2
+               AND length(remote_uid) > 0
+               AND remote_uid NOT GLOB '*[^0-9]*'",
+            params![account_id, folder_id],
+            |r| r.get(0),
         )?;
-        let rows = stmt.query_map(params![account_id, folder_id], |r| r.get::<_, String>(0))?;
-        let mut max_uid = 0u32;
-        for r in rows {
-            if let Ok(uid) = r?.parse::<u32>() {
-                if uid > max_uid {
-                    max_uid = uid;
-                }
-            }
-        }
-        Ok(max_uid)
+        Ok(max_uid.and_then(|v| u32::try_from(v).ok()).unwrap_or(0))
     }
 
     /// Returns the lowest numeric IMAP UID cached in a folder (for loading older pages on scroll).
     pub fn lowest_numeric_uid(&self, account_id: &str, folder_id: &str) -> Result<Option<u32>> {
         let conn = self.lock_read_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT remote_uid FROM messages WHERE account_id = ?1 AND folder_id = ?2",
+        let min_uid: Option<i64> = conn.query_row(
+            "SELECT MIN(CAST(remote_uid AS INTEGER))
+             FROM messages
+             WHERE account_id = ?1 AND folder_id = ?2
+               AND length(remote_uid) > 0
+               AND remote_uid NOT GLOB '*[^0-9]*'
+               AND CAST(remote_uid AS INTEGER) > 0",
+            params![account_id, folder_id],
+            |r| r.get(0),
         )?;
-        let rows = stmt.query_map(params![account_id, folder_id], |r| r.get::<_, String>(0))?;
-        let mut min_uid: Option<u32> = None;
-        for r in rows {
-            if let Ok(uid) = r?.parse::<u32>() {
-                if uid > 0 {
-                    min_uid = Some(match min_uid {
-                        Some(cur) => cur.min(uid),
-                        None => uid,
-                    });
-                }
-            }
-        }
-        Ok(min_uid)
+        Ok(min_uid.and_then(|v| u32::try_from(v).ok()).filter(|&v| v > 0))
     }
 
     /// Returns how many messages are currently cached locally in `folder_id`.
@@ -1981,81 +1995,105 @@ impl EncryptedCache {
         let mut remaining_to_free = current_usage - budget;
         let tx = conn.transaction()?;
 
-        // Tier 1: Evict attachment binary payloads (LRU)
-        if remaining_to_free > 0 {
-            let candidates: Vec<(String, i64, i64)> = {
+        // Tier 1: Evict attachment binary payloads (LRU) in bounded pages using stored enc_size_bytes
+        while remaining_to_free > 0 {
+            let candidates: Vec<(String, i64)> = {
                 let mut stmt = tx.prepare(
-                    "SELECT a.id, length(a.enc_meta), length(a.enc_data)
+                    "SELECT a.id, a.enc_size_bytes
                      FROM attachments a
                      JOIN messages m ON m.id = a.message_id
                      WHERE a.enc_data IS NOT NULL AND m.is_pinned = 0
-                     ORDER BY a.last_accessed_at ASC",
+                     ORDER BY a.last_accessed_at ASC
+                     LIMIT 128",
                 )?;
-                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()?
             };
-            for (att_id, meta_len, data_len) in candidates {
+            if candidates.is_empty() {
+                break;
+            }
+            for (att_id, total_size) in candidates {
                 if remaining_to_free == 0 {
                     break;
                 }
+                let meta_len: i64 = tx.query_row(
+                    "SELECT length(enc_meta) FROM attachments WHERE id = ?1",
+                    params![att_id],
+                    |r| r.get(0),
+                )?;
                 tx.execute(
                     "UPDATE attachments SET enc_data = NULL, enc_size_bytes = ?1 WHERE id = ?2",
                     params![meta_len, att_id],
                 )?;
-                let freed = data_len.max(0) as u64;
+                let freed = (total_size - meta_len).max(0) as u64;
                 evicted_bytes += freed;
                 remaining_to_free = remaining_to_free.saturating_sub(freed);
             }
         }
 
-        // Tier 2: Evict cached bodies of non-pinned messages (LRU), preserving envelopes
-        if remaining_to_free > 0 {
-            let candidates: Vec<(String, i64, i64)> = {
+        // Tier 2: Evict cached bodies of non-pinned messages (LRU) in bounded pages, preserving envelopes
+        while remaining_to_free > 0 {
+            let candidates: Vec<(String, i64)> = {
                 let mut stmt = tx.prepare(
-                    "SELECT id, length(enc_envelope), length(enc_body)
+                    "SELECT id, enc_size_bytes
                      FROM messages
                      WHERE enc_body IS NOT NULL AND is_pinned = 0
-                     ORDER BY last_accessed_at ASC",
+                     ORDER BY last_accessed_at ASC
+                     LIMIT 128",
                 )?;
-                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()?
             };
-            for (msg_id, env_len, body_len) in candidates {
+            if candidates.is_empty() {
+                break;
+            }
+            for (msg_id, total_size) in candidates {
                 if remaining_to_free == 0 {
                     break;
                 }
+                let env_len: i64 = tx.query_row(
+                    "SELECT length(enc_envelope) FROM messages WHERE id = ?1",
+                    params![msg_id],
+                    |r| r.get(0),
+                )?;
                 tx.execute(
                     "UPDATE messages SET enc_body = NULL, has_body_cached = 0, enc_size_bytes = ?1 WHERE id = ?2",
                     params![env_len, msg_id],
                 )?;
-                let freed = body_len.max(0) as u64;
+                let freed = (total_size - env_len).max(0) as u64;
                 evicted_bytes += freed;
                 remaining_to_free = remaining_to_free.saturating_sub(freed);
             }
         }
 
-        // Tier 3: Evict oldest non-pinned envelopes if budget is still exceeded
+        // Tier 3: Evict oldest non-pinned envelopes in bounded pages if budget is still exceeded
         if remaining_to_free > 0 {
-            let candidates: Vec<(String, String, i64)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT id, folder_id, enc_size_bytes
-                     FROM messages
-                     WHERE is_pinned = 0
-                     ORDER BY last_accessed_at ASC",
-                )?;
-                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()?
-            };
             let mut touched_folders = std::collections::HashSet::new();
-            for (msg_id, folder_id, size_b) in candidates {
-                if remaining_to_free == 0 {
+            while remaining_to_free > 0 {
+                let candidates: Vec<(String, String, i64)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, folder_id, enc_size_bytes
+                         FROM messages
+                         WHERE is_pinned = 0
+                         ORDER BY last_accessed_at ASC
+                         LIMIT 128",
+                    )?;
+                    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                if candidates.is_empty() {
                     break;
                 }
-                tx.execute("DELETE FROM messages WHERE id = ?1", params![msg_id])?;
-                touched_folders.insert(folder_id);
-                let freed = size_b.max(0) as u64;
-                evicted_bytes += freed;
-                remaining_to_free = remaining_to_free.saturating_sub(freed);
+                for (msg_id, folder_id, size_b) in candidates {
+                    if remaining_to_free == 0 {
+                        break;
+                    }
+                    tx.execute("DELETE FROM messages WHERE id = ?1", params![msg_id])?;
+                    touched_folders.insert(folder_id);
+                    let freed = size_b.max(0) as u64;
+                    evicted_bytes += freed;
+                    remaining_to_free = remaining_to_free.saturating_sub(freed);
+                }
             }
             for fid in touched_folders {
                 recompute_folder_counts_tx(&tx, &fid)?;
@@ -2064,7 +2102,7 @@ impl EncryptedCache {
 
         tx.commit()?;
         if evicted_bytes > 0 {
-            let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+            let _ = conn.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(PASSIVE);");
         }
         Ok(evicted_bytes)
     }
@@ -2110,9 +2148,16 @@ impl EncryptedCache {
             [],
             |r| r.get(0),
         )?;
-        let db_file_bytes = std::fs::metadata(&self.db_path)
+        let mut db_file_bytes = std::fs::metadata(&self.db_path)
             .map(|m| m.len())
             .unwrap_or(0);
+        for suffix in ["-wal", "-shm"] {
+            let mut side = self.db_path.as_os_str().to_os_string();
+            side.push(suffix);
+            if let Ok(m) = std::fs::metadata(&side) {
+                db_file_bytes = db_file_bytes.saturating_add(m.len());
+            }
+        }
         let max_bytes = self.max_bytes();
 
         Ok(CacheStats {
@@ -2132,6 +2177,14 @@ impl EncryptedCache {
     pub(crate) fn set_max_bytes_for_test(&self, bytes: u64) -> Result<u64> {
         *self.max_bytes.lock().unwrap() = bytes;
         self.enforce_size_limit()
+    }
+}
+
+impl Drop for EncryptedCache {
+    fn drop(&mut self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
     }
 }
 

@@ -1,9 +1,11 @@
 #pragma once
 
+#include <QIcon>
+#include <QMenu>
 #include <QObject>
 #include <QPalette>
 #include <QPointer>
-#include <QMenu>
+#include <QString>
 #include <QSystemTrayIcon>
 #include <memory>
 
@@ -48,6 +50,10 @@ private:
 
     bool m_enabled = false;
     int m_unreadCount = 0;
+
+    QIcon m_normalIcon;
+    QIcon m_unreadIcon;
+    QString m_lastPaletteKey;
 
     QPointer<QMenu> m_menu;
     QPointer<QAction> m_syncAction;

@@ -12,7 +12,8 @@ Rectangle {
     property var appearanceCfg: ({ reader_background: "theme" })
     property bool compactMode: false
 
-    Kirigami.Theme.inherit: !activeTheme || activeTheme.follow_system
+    Kirigami.Theme.colorSet: Kirigami.Theme.View
+    Kirigami.Theme.inherit: false
     Kirigami.Theme.backgroundColor: (!activeTheme || activeTheme.follow_system) ? undefined : activeTheme.window_bg
     Kirigami.Theme.alternateBackgroundColor: (!activeTheme || activeTheme.follow_system) ? undefined : activeTheme.alternate_bg
     Kirigami.Theme.textColor: (!activeTheme || activeTheme.follow_system) ? undefined : activeTheme.text
@@ -306,6 +307,7 @@ Rectangle {
                 Controls.Label {
                     visible: viewer.messageDetail && viewer.messageDetail.envelope.to.length > 0
                     text: "To: " + (viewer.messageDetail ? viewer.formatAddressList(viewer.messageDetail.envelope.to) : "")
+                    textFormat: Text.PlainText
                     font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
                     opacity: 0.8
                     wrapMode: Text.Wrap
@@ -315,6 +317,7 @@ Rectangle {
                 Controls.Label {
                     visible: viewer.messageDetail && viewer.messageDetail.envelope.cc.length > 0
                     text: "CC: " + (viewer.messageDetail ? viewer.formatAddressList(viewer.messageDetail.envelope.cc) : "")
+                    textFormat: Text.PlainText
                     font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
                     opacity: 0.8
                     wrapMode: Text.Wrap
@@ -424,9 +427,28 @@ Rectangle {
 
                 Binding {
                     target: htmlWebLoader.item
+                    property: "controller"
+                    value: viewer.controller
+                    when: htmlWebLoader.status === Loader.Ready
+                }
+                Binding {
+                    target: htmlWebLoader.item
+                    property: "messageId"
+                    value: (viewer.messageDetail && viewer.messageDetail.envelope)
+                           ? viewer.messageDetail.envelope.id : ""
+                    when: htmlWebLoader.status === Loader.Ready
+                }
+                Binding {
+                    target: htmlWebLoader.item
                     property: "htmlContent"
                     value: (bodyContainer.useWebEngineHtml && viewer.messageDetail && viewer.messageDetail.html_body_sanitized)
                            ? viewer.messageDetail.html_body_sanitized : ""
+                    when: htmlWebLoader.status === Loader.Ready
+                }
+                Binding {
+                    target: htmlWebLoader.item
+                    property: "allowRemoteImages"
+                    value: viewer.messageDetail ? !viewer.messageDetail.has_blocked_remote_images : false
                     when: htmlWebLoader.status === Loader.Ready
                 }
                 Binding {
@@ -487,7 +509,7 @@ Rectangle {
                         return viewer.messageDetail.text_body || "(Message body was evicted from cache — sync again to re-download)"
                     }
                     onLinkActivated: function(link) {
-                        Qt.openUrlExternally(link)
+                        controller.openExternalUrl(link)
                     }
                 }
             }

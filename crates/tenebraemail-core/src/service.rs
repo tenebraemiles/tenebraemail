@@ -841,10 +841,19 @@ impl MailService {
                     let (sanitized, blocked) = match payload.raw_html_body {
                         Some(mut raw) => {
                             // Inline cached `cid:` raster images as `data:image/...;base64,...`
-                            // so Qt renders genuine embedded email images safely without network access.
+                            // with size & replacement caps to prevent memory-amplification bombs.
+                            const MAX_INLINE_HTML_BYTES: usize = 12 * 1024 * 1024;
+                            const MAX_REPLACEMENTS_PER_CID: usize = 8;
                             for att in &attachments {
+                                if raw.len() >= MAX_INLINE_HTML_BYTES {
+                                    break;
+                                }
                                 if att.is_inline && att.is_cached {
-                                    if let Some(ref cid) = att.content_id {
+                                    if let Some(ref cid_raw) = att.content_id {
+                                        let cid = cid_raw.trim();
+                                        if cid.is_empty() {
+                                            continue;
+                                        }
                                         let ct = att.content_type.to_ascii_lowercase();
                                         if matches!(
                                             ct.as_str(),
@@ -854,14 +863,25 @@ impl MailService {
                                                 | "image/gif"
                                                 | "image/webp"
                                         ) {
+                                            let needle = format!("cid:{cid}");
+                                            if !raw.contains(&needle) {
+                                                continue;
+                                            }
                                             if let Ok(Some((_, bytes))) =
                                                 cache.get_attachment_data(&att.id)
                                             {
+                                                if bytes.len() > 6 * 1024 * 1024 {
+                                                    continue;
+                                                }
                                                 use base64::engine::general_purpose::STANDARD as B64;
                                                 use base64::Engine;
                                                 let data_uri =
                                                     format!("data:{ct};base64,{}", B64.encode(&bytes));
-                                                raw = raw.replace(&format!("cid:{cid}"), &data_uri);
+                                                raw = raw.replacen(
+                                                    &needle,
+                                                    &data_uri,
+                                                    MAX_REPLACEMENTS_PER_CID,
+                                                );
                                             }
                                         }
                                     }
@@ -905,19 +925,22 @@ impl MailService {
     /// authoritative folder unread counts.
     pub async fn set_message_flags(&self, message_id: &str, flags: MessageFlags) -> Result<()> {
         let cache = self.require_cache()?;
-        let msg_info = cache.get_message(message_id)?;
+        let meta_row = cache
+            .get_messages_meta_batch(&[message_id.to_string()])?
+            .into_iter()
+            .next();
         let mut imap_status_updates: Vec<(String, u32, u32)> = Vec::new();
 
-        if let Some((env, _, _)) = msg_info {
+        if let Some((_, account_id, folder_id, remote_uid, _)) = meta_row {
             let cfg = self.config_snapshot();
-            if let Some(account) = cfg.find_account(&env.account_id) {
+            if let Some(account) = cfg.find_account(&account_id) {
                 match account.incoming_protocol {
                     IncomingProtocol::Imap => {
                         let secret = self.resolve_account_secret(account).await?;
                         let account_folders = cache.list_folders(&account.id)?;
                         let remote_folder = account_folders
                             .iter()
-                            .find(|f| f.id == env.folder_id)
+                            .find(|f| f.id == folder_id)
                             .map(|f| f.remote_path.clone())
                             .unwrap_or_else(|| "INBOX".to_string());
 
@@ -949,7 +972,7 @@ impl MailService {
                             account,
                             &secret,
                             &remote_folder,
-                            &env.remote_uid,
+                            &remote_uid,
                             flags,
                             &remote_status_paths,
                             cfg.security.strict_tls,
@@ -973,7 +996,7 @@ impl MailService {
                         jmap::update_message_flags(
                             account,
                             &secret,
-                            &env.remote_uid,
+                            &remote_uid,
                             flags,
                             cfg.security.strict_tls,
                         )
@@ -1619,14 +1642,35 @@ impl MailService {
         Ok(remote_removed.max(local_removed))
     }
 
-    /// Saves a cached attachment to `dest_dir` using a sanitized filename.
+    /// Saves a cached attachment to `dest_dir` using a sanitized filename without
+    /// silently overwriting existing files.
     pub fn save_attachment(&self, attachment_id: &str, dest_dir: &Path) -> Result<PathBuf> {
+        if !dest_dir.is_dir() {
+            return Err(MailError::Validation(
+                "Attachment destination is not an existing directory".into(),
+            ));
+        }
         let cache = self.require_cache()?;
         let (meta, data) = cache
             .get_attachment_data(attachment_id)?
             .ok_or_else(|| MailError::NotFound("Attachment payload is not cached locally".into()))?;
         let safe_name = sanitize_attachment_filename(&meta.filename);
-        let dest_path = dest_dir.join(safe_name);
+        let mut dest_path = dest_dir.join(&safe_name);
+        if dest_path.exists() {
+            let p = Path::new(&safe_name);
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("attachment");
+            let ext = p.extension().and_then(|s| s.to_str());
+            for n in 1..=9999u32 {
+                let candidate = match ext {
+                    Some(e) if !e.is_empty() => dest_dir.join(format!("{stem} ({n}).{e}")),
+                    _ => dest_dir.join(format!("{stem} ({n})")),
+                };
+                if !candidate.exists() {
+                    dest_path = candidate;
+                    break;
+                }
+            }
+        }
         std::fs::write(&dest_path, data)?;
         Ok(dest_path)
     }

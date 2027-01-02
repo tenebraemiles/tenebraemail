@@ -194,17 +194,29 @@ pub fn sanitize_email_html(
                     }
                     return Some(value.into());
                 }
-                if lower.starts_with("data:image/") {
+                // Allow only safe raster inline data URIs (never SVG/HTML).
+                if is_safe_raster_data_uri(&lower) {
                     return Some(value.into());
                 }
                 // Drop empty, relative, or unresolved cid: image sources so Qt never tries
                 // to resolve them against qrc:/.../MessageViewerPane.qml.
                 return None;
             }
-            if element == "a" && attribute == "href" && strip_tracking_params {
-                if let Some(cleaned) = strip_url_tracking(value) {
-                    return Some(cleaned.into());
+            if element == "a" && attribute == "href" {
+                let trimmed = value.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if !(lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || lower.starts_with("mailto:"))
+                {
+                    return None;
                 }
+                if strip_tracking_params {
+                    if let Some(cleaned) = strip_url_tracking(trimmed) {
+                        return Some(cleaned.into());
+                    }
+                }
+                return Some(trimmed.to_string().into());
             }
             if attribute == "style" {
                 // Keep only benign typography/color CSS rules.
@@ -223,6 +235,32 @@ pub fn sanitize_email_html(
         html,
         blocked_remote_images: blocked_flag.load(Ordering::Relaxed),
     }
+}
+
+fn is_safe_raster_data_uri(lower: &str) -> bool {
+    lower.starts_with("data:image/png;")
+        || lower.starts_with("data:image/jpeg;")
+        || lower.starts_with("data:image/jpg;")
+        || lower.starts_with("data:image/gif;")
+        || lower.starts_with("data:image/webp;")
+}
+
+/// Finds the closing `>` of an HTML tag while respecting quoted attribute values.
+fn find_tag_close(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: u8 = 0;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// Removes `<img>` tags whose `src` attribute was stripped (blocked remote images,
@@ -244,12 +282,16 @@ fn strip_sourceless_img_tags(html: &str) -> String {
                     Some(b' ' | b'>' | b'/' | b'\t' | b'\n' | b'\r')
                 );
             if is_img {
-                if let Some(close_rel) = rest.find('>') {
+                if let Some(close_rel) = find_tag_close(rest) {
                     let tag = &rest[..=close_rel];
                     let tag_lower = tag.to_ascii_lowercase();
                     let has_valid_src = tag_lower.contains(" src=\"http://")
                         || tag_lower.contains(" src=\"https://")
-                        || tag_lower.contains(" src=\"data:image/");
+                        || tag_lower.contains(" src=\"data:image/png;")
+                        || tag_lower.contains(" src=\"data:image/jpeg;")
+                        || tag_lower.contains(" src=\"data:image/jpg;")
+                        || tag_lower.contains(" src=\"data:image/gif;")
+                        || tag_lower.contains(" src=\"data:image/webp;");
                     if has_valid_src {
                         out.push_str(tag);
                     }
@@ -274,7 +316,18 @@ fn filter_safe_inline_css(style: &str) -> String {
         let p = prop.trim().to_ascii_lowercase();
         let v = val.trim();
         let v_lower = v.to_ascii_lowercase();
-        if v_lower.contains("url(") || v_lower.contains("expression(") || v_lower.contains("import")
+        // Reject CSS escape sequences, comments, external resource fetchers, and legacy JS hooks.
+        if v.contains('\\')
+            || v.contains("/*")
+            || v.contains("*/")
+            || v.contains('@')
+            || v_lower.contains("url")
+            || v_lower.contains("image-set")
+            || v_lower.contains("src(")
+            || v_lower.contains("expression")
+            || v_lower.contains("behavior")
+            || v_lower.contains("-moz-binding")
+            || v_lower.contains("import")
         {
             continue;
         }
@@ -381,39 +434,74 @@ fn strip_url_tracking(raw: &str) -> Option<String> {
     Some(url.to_string())
 }
 
-/// Converts HTML to readable plain text (used for `multipart/alternative` and list snippets).
+/// Single-pass HTML-to-plain-text converter (used for `multipart/alternative` and snippets).
+/// Avoids chained full-document `.replace()` allocations and strips `<style>`/`<script>` blocks.
 pub fn html_to_plain_text(html: &str) -> String {
-    let mut with_breaks = html
-        .replace("<br>", "\n")
-        .replace("<br/>", "\n")
-        .replace("<br />", "\n")
-        .replace("</p>", "\n\n")
-        .replace("</div>", "\n")
-        .replace("</li>", "\n")
-        .replace("<li>", " • ")
-        .replace("</tr>", "\n")
-        .replace("</td>", "\t");
+    html_to_plain_text_limited(html, usize::MAX)
+}
 
-    // Strip style/script blocks completely before removing tags.
-    with_breaks = strip_tag_block(&with_breaks, "style");
-    with_breaks = strip_tag_block(&with_breaks, "script");
+fn html_to_plain_text_limited(html: &str, max_chars: usize) -> String {
+    let bytes = html.as_bytes();
+    let mut raw = String::with_capacity(html.len().min(max_chars.saturating_mul(2).max(256)));
+    let mut i = 0;
 
-    let mut out = String::with_capacity(with_breaks.len());
-    let mut in_tag = false;
-    for ch in with_breaks.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    while i < bytes.len() && raw.len() < max_chars.saturating_mul(4) {
+        if bytes[i] == b'<' {
+            let rest = &html[i..];
+            if let Some(close_rel) = find_tag_close(rest) {
+                let tag_inner = rest[1..close_rel].trim();
+                let mut parts = tag_inner.split_whitespace();
+                let tag_name = parts.next().unwrap_or("").trim_end_matches('/');
+
+                if tag_name.eq_ignore_ascii_case("style") || tag_name.eq_ignore_ascii_case("script")
+                {
+                    let close_pat = if tag_name.eq_ignore_ascii_case("style") {
+                        "</style>"
+                    } else {
+                        "</script>"
+                    };
+                    let after_open = i + close_rel + 1;
+                    if let Some(end_rel) = find_ascii_case_insensitive(&html[after_open..], close_pat)
+                    {
+                        i = after_open + end_rel + close_pat.len();
+                    } else {
+                        break;
+                    }
+                    continue;
+                } else if tag_name.eq_ignore_ascii_case("br")
+                    || tag_name.eq_ignore_ascii_case("/div")
+                    || tag_name.eq_ignore_ascii_case("/li")
+                    || tag_name.eq_ignore_ascii_case("/tr")
+                {
+                    raw.push('\n');
+                } else if tag_name.eq_ignore_ascii_case("/p") {
+                    raw.push_str("\n\n");
+                } else if tag_name.eq_ignore_ascii_case("li") {
+                    raw.push_str(" • ");
+                } else if tag_name.eq_ignore_ascii_case("/td") {
+                    raw.push('\t');
+                }
+                i += close_rel + 1;
+                continue;
+            }
         }
+        if bytes[i] == b'&' {
+            let rest = &html[i..];
+            if let Some((decoded, len)) = decode_entity_at(rest) {
+                raw.push(decoded);
+                i += len;
+                continue;
+            }
+        }
+        let ch = html[i..].chars().next().unwrap();
+        raw.push(ch);
+        i += ch.len_utf8();
     }
 
-    let decoded = decode_basic_html_entities(&out);
     // Collapse excessive blank lines.
-    let mut result = String::new();
+    let mut result = String::with_capacity(raw.len());
     let mut blank_run = 0;
-    for line in decoded.lines() {
+    for line in raw.lines() {
         let trimmed = line.trim_end();
         if trimmed.is_empty() {
             blank_run += 1;
@@ -429,41 +517,45 @@ pub fn html_to_plain_text(html: &str) -> String {
     result.trim().to_string()
 }
 
-fn strip_tag_block(input: &str, tag: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    let mut out = String::with_capacity(input.len());
-    let mut idx = 0;
-    while idx < input.len() {
-        if let Some(start_rel) = lower[idx..].find(&open) {
-            let start = idx + start_rel;
-            out.push_str(&input[idx..start]);
-            if let Some(end_rel) = lower[start..].find(&close) {
-                idx = start + end_rel + close.len();
-            } else {
-                break;
-            }
-        } else {
-            out.push_str(&input[idx..]);
-            break;
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return None;
+    }
+    let first = nb[0];
+    let mut i = 0;
+    while i + nb.len() <= hb.len() {
+        if hb[i].to_ascii_lowercase() == first
+            && hb[i..i + nb.len()].eq_ignore_ascii_case(nb)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn decode_entity_at(s: &str) -> Option<(char, usize)> {
+    const ENTITIES: &[(&str, char)] = &[
+        ("&nbsp;", ' '),
+        ("&amp;", '&'),
+        ("&lt;", '<'),
+        ("&gt;", '>'),
+        ("&quot;", '"'),
+        ("&#39;", '\''),
+        ("&apos;", '\''),
+    ];
+    for &(pat, ch) in ENTITIES {
+        if s.len() >= pat.len() && s.as_bytes()[..pat.len()].eq_ignore_ascii_case(pat.as_bytes()) {
+            return Some((ch, pat.len()));
         }
     }
-    out
+    None
 }
 
-fn decode_basic_html_entities(s: &str) -> String {
-    s.replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-}
-
-/// Sanitizes an untrusted attachment filename to prevent path traversal (`../`) and
-/// Windows reserved device names (`CON`, `NUL`, `PRN`, `AUX`, `COM1`, `LPT1`, etc.).
+/// Sanitizes an untrusted attachment filename to prevent path traversal (`../`),
+/// Unicode BiDi spoofing, excessive lengths, and Windows reserved device names.
 pub fn sanitize_attachment_filename(raw: &str) -> String {
     let base = raw
         .rsplit(['/', '\\'])
@@ -473,8 +565,9 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
 
     let mut clean: String = base
         .chars()
+        .filter(|c| !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'))
         .map(|c| match c {
-            '\0'..='\x1f' | '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            '\0'..='\x1f' | '\x7f' | '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
             _ => c,
         })
         .collect();
@@ -483,11 +576,15 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
     if clean.is_empty() {
         clean = "attachment.bin".to_string();
     }
+    if clean.chars().count() > 200 {
+        clean = clean.chars().take(200).collect();
+    }
 
     let stem_upper = clean
         .split('.')
         .next()
         .unwrap_or("")
+        .trim()
         .to_ascii_uppercase();
     let is_windows_reserved = matches!(
         stem_upper.as_str(),
@@ -560,6 +657,33 @@ mod tests {
     fn sanitizes_traversal_and_windows_reserved_filenames() {
         assert_eq!(sanitize_attachment_filename("../../etc/passwd"), "passwd");
         assert_eq!(sanitize_attachment_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_attachment_filename("CON .txt"), "_CON .txt");
         assert_eq!(sanitize_attachment_filename("..\\evil:file?.pdf"), "evil_file_.pdf");
+        assert_eq!(
+            sanitize_attachment_filename("invoice\u{202E}fdp.exe"),
+            "invoicefdp.exe"
+        );
+        assert!(sanitize_attachment_filename(&"a".repeat(300)).chars().count() <= 200);
+    }
+
+    #[test]
+    fn blocks_svg_data_uri_and_css_escape_smuggling() {
+        let html = r#"<a href="data:text/html,<script>alert(1)</script>">Bad</a><img src="data:image/svg+xml;base64,PHN2Zz4=" /><img src="data:image/png;base64,AAAA" /><div style="background: \75 rl(https://evil.example/track); color: red">Hi</div>"#;
+        let res = sanitize_email_html(html, true, false);
+        assert!(!res.html.contains("data:text/html"));
+        assert!(!res.html.contains("svg+xml"));
+        assert!(res.html.contains("data:image/png;base64,AAAA"));
+        assert!(!res.html.contains("evil.example"));
+        assert!(res.html.contains("color: red"));
+    }
+
+    #[test]
+    fn html_to_plain_text_strips_style_script_and_decodes_entities() {
+        let html = "<style>body{color:red}</style><script>alert(1)</script><p>Hello &amp; <b>world</b><br>Line 2</p>";
+        let plain = html_to_plain_text(html);
+        assert!(!plain.contains("color:red"));
+        assert!(!plain.contains("alert"));
+        assert!(plain.contains("Hello & world"));
+        assert!(plain.contains("Line 2"));
     }
 }

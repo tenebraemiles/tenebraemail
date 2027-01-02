@@ -52,12 +52,13 @@ QTextCursor RichTextHandler::activeCursor() const {
     if (!doc) {
         return QTextCursor();
     }
+    const int maxPos = qMax(0, doc->characterCount() - 1);
     QTextCursor cursor(doc);
     if (m_selectionStart != m_selectionEnd) {
-        cursor.setPosition(m_selectionStart);
-        cursor.setPosition(m_selectionEnd, QTextCursor::KeepAnchor);
+        cursor.setPosition(qBound(0, m_selectionStart, maxPos));
+        cursor.setPosition(qBound(0, m_selectionEnd, maxPos), QTextCursor::KeepAnchor);
     } else {
-        cursor.setPosition(qBound(0, m_cursorPosition, doc->characterCount() > 0 ? doc->characterCount() - 1 : 0));
+        cursor.setPosition(qBound(0, m_cursorPosition, maxPos));
     }
     return cursor;
 }
@@ -221,11 +222,23 @@ void RichTextHandler::insertBlockquote() {
 
 void RichTextHandler::insertLink(const QString& url, const QString& label) {
     QTextCursor cursor = activeCursor();
-    if (cursor.isNull() || url.trimmed().isEmpty()) {
+    const QString trimmed = url.trimmed();
+    if (cursor.isNull() || trimmed.isEmpty()) {
         return;
     }
-    const QString safeUrl = url.trimmed().toHtmlEscaped();
-    const QString text = label.trimmed().isEmpty() ? safeUrl : label.trimmed().toHtmlEscaped();
+    QUrl parsed = QUrl(trimmed);
+    if (parsed.scheme().isEmpty()) {
+        parsed = QUrl(QStringLiteral("https://") + trimmed);
+    }
+    const QString scheme = parsed.scheme().toLower();
+    if (!parsed.isValid()
+        || (scheme != QLatin1String("http")
+            && scheme != QLatin1String("https")
+            && scheme != QLatin1String("mailto"))) {
+        return;
+    }
+    const QString safeUrl = QString::fromUtf8(parsed.toEncoded()).toHtmlEscaped();
+    const QString text = label.trimmed().isEmpty() ? trimmed.toHtmlEscaped() : label.trimmed().toHtmlEscaped();
     cursor.insertHtml(QStringLiteral("<a href=\"%1\">%2</a> ").arg(safeUrl, text));
 }
 
@@ -277,12 +290,16 @@ QString RichTextHandler::getPlainText() const {
 void RichTextHandler::setHtmlContent(const QString& html) {
     if (QTextDocument* doc = textDocument()) {
         doc->setHtml(html);
+        doc->clearUndoRedoStacks();
+        doc->setModified(false);
     }
 }
 
 void RichTextHandler::setPlainContent(const QString& text) {
     if (QTextDocument* doc = textDocument()) {
         doc->setPlainText(text);
+        doc->clearUndoRedoStacks();
+        doc->setModified(false);
     }
 }
 

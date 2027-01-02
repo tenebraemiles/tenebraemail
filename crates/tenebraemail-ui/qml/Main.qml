@@ -13,16 +13,16 @@ Kirigami.ApplicationWindow {
     minimumHeight: 560
     visible: true
 
-    palette.window: (!root.activeTheme || root.activeTheme.follow_system) ? Kirigami.Theme.backgroundColor : root.activeTheme.window_bg
-    palette.windowText: (!root.activeTheme || root.activeTheme.follow_system) ? Kirigami.Theme.textColor : root.activeTheme.text
-    palette.base: (!root.activeTheme || root.activeTheme.follow_system) ? Kirigami.Theme.backgroundColor : root.activeTheme.view_bg
-    palette.alternateBase: (!root.activeTheme || root.activeTheme.follow_system) ? Kirigami.Theme.alternateBackgroundColor : root.activeTheme.alternate_bg
-    palette.text: (!root.activeTheme || root.activeTheme.follow_system) ? Kirigami.Theme.textColor : root.activeTheme.text
-    palette.button: (!root.activeTheme || root.activeTheme.follow_system) ? Kirigami.Theme.alternateBackgroundColor : root.activeTheme.alternate_bg
-    palette.buttonText: (!root.activeTheme || root.activeTheme.follow_system) ? Kirigami.Theme.textColor : root.activeTheme.text
-    palette.highlight: (!root.activeTheme || root.activeTheme.follow_system) ? Kirigami.Theme.highlightColor : root.activeTheme.accent
-    palette.highlightedText: (!root.activeTheme || root.activeTheme.follow_system) ? Kirigami.Theme.highlightedTextColor : root.activeTheme.accent_text
-    palette.placeholderText: (!root.activeTheme || root.activeTheme.follow_system) ? Kirigami.Theme.disabledTextColor : root.activeTheme.muted_text
+    palette.window: (!root.activeTheme || root.activeTheme.follow_system) ? undefined : root.activeTheme.window_bg
+    palette.windowText: (!root.activeTheme || root.activeTheme.follow_system) ? undefined : root.activeTheme.text
+    palette.base: (!root.activeTheme || root.activeTheme.follow_system) ? undefined : root.activeTheme.view_bg
+    palette.alternateBase: (!root.activeTheme || root.activeTheme.follow_system) ? undefined : root.activeTheme.alternate_bg
+    palette.text: (!root.activeTheme || root.activeTheme.follow_system) ? undefined : root.activeTheme.text
+    palette.button: (!root.activeTheme || root.activeTheme.follow_system) ? undefined : root.activeTheme.alternate_bg
+    palette.buttonText: (!root.activeTheme || root.activeTheme.follow_system) ? undefined : root.activeTheme.text
+    palette.highlight: (!root.activeTheme || root.activeTheme.follow_system) ? undefined : root.activeTheme.accent
+    palette.highlightedText: (!root.activeTheme || root.activeTheme.follow_system) ? undefined : root.activeTheme.accent_text
+    palette.placeholderText: (!root.activeTheme || root.activeTheme.follow_system) ? undefined : root.activeTheme.muted_text
 
     property var accountsList: safeParse(mailController.accountsJson, [])
     property var foldersList: safeParse(mailController.foldersJson, [])
@@ -783,7 +783,8 @@ Kirigami.ApplicationWindow {
         topPadding: 0
         bottomPadding: 0
 
-        Kirigami.Theme.inherit: !root.activeTheme || root.activeTheme.follow_system
+        Kirigami.Theme.colorSet: Kirigami.Theme.Window
+        Kirigami.Theme.inherit: false
         Kirigami.Theme.backgroundColor: (!root.activeTheme || root.activeTheme.follow_system) ? undefined : root.activeTheme.sidebar_bg
         Kirigami.Theme.alternateBackgroundColor: (!root.activeTheme || root.activeTheme.follow_system) ? undefined : root.activeTheme.alternate_bg
         Kirigami.Theme.textColor: (!root.activeTheme || root.activeTheme.follow_system) ? undefined : root.activeTheme.text
@@ -845,7 +846,8 @@ Kirigami.ApplicationWindow {
         contentItem: ColumnLayout {
             spacing: 0
 
-            Kirigami.Theme.inherit: !root.activeTheme || root.activeTheme.follow_system
+            Kirigami.Theme.colorSet: Kirigami.Theme.Window
+        Kirigami.Theme.inherit: false
             Kirigami.Theme.backgroundColor: (!root.activeTheme || root.activeTheme.follow_system) ? undefined : root.activeTheme.sidebar_bg
             Kirigami.Theme.alternateBackgroundColor: (!root.activeTheme || root.activeTheme.follow_system) ? undefined : root.activeTheme.alternate_bg
             Kirigami.Theme.textColor: (!root.activeTheme || root.activeTheme.follow_system) ? undefined : root.activeTheme.text
@@ -880,17 +882,21 @@ Kirigami.ApplicationWindow {
                         Layout.leftMargin: 2
                     }
                     Controls.ToolButton {
+                        id: mainMenuBtn
                         icon.name: "application-menu"
                         Controls.ToolTip.text: "Menu"
-                        Controls.ToolTip.visible: hovered
+                        Controls.ToolTip.visible: hovered && !mainAppMenu.opened
                         onClicked: mainAppMenu.open()
 
                         Controls.Menu {
                             id: mainAppMenu
+                            y: mainMenuBtn.height
+                            popupType: Controls.Popup.Item
 
                             Controls.Menu {
                                 title: "Layout"
                                 icon.name: "view-split-left-right"
+                                popupType: Controls.Popup.Item
 
                                 Controls.MenuItem {
                                     text: "Classic 3-Column"
@@ -915,6 +921,7 @@ Kirigami.ApplicationWindow {
                             Controls.Menu {
                                 title: "Theme"
                                 icon.name: "preferences-desktop-theme"
+                                popupType: Controls.Popup.Item
 
                                 Repeater {
                                     model: root.themesList.slice(0, 10)
@@ -1013,6 +1020,7 @@ Kirigami.ApplicationWindow {
                         Controls.Menu {
                             id: newMessageAccountMenu
                             y: newMessageBtn.height
+                            popupType: Controls.Popup.Item
 
                             Repeater {
                                 model: root.accountsList
@@ -1038,6 +1046,7 @@ Kirigami.ApplicationWindow {
                     Controls.ComboBox {
                         id: accountCombo
                         Layout.fillWidth: true
+                        Component.onCompleted: if (popup) popup.popupType = Controls.Popup.Item
                         model: {
                             var items = []
                             for (var i = 0; i < root.accountsList.length; i++) {
@@ -1160,6 +1169,7 @@ Kirigami.ApplicationWindow {
 
                             Controls.Menu {
                                 id: trashFolderMenu
+                                popupType: Controls.Popup.Item
                                 Controls.MenuItem {
                                     text: "Empty Trash…"
                                     icon.name: "trash-empty"
@@ -1176,6 +1186,7 @@ Kirigami.ApplicationWindow {
                                 }
                                 Controls.Label {
                                     text: modelData.name
+                                    textFormat: Text.PlainText
                                     font.bold: modelData.unread_count > 0
                                     color: sysFolderItem.highlighted
                                            ? Kirigami.Theme.highlightedTextColor
@@ -1319,6 +1330,7 @@ Kirigami.ApplicationWindow {
 
                                 Controls.Label {
                                     text: modelData.name
+                                    textFormat: Text.PlainText
                                     font.bold: modelData.unread_count > 0 || (modelData.has_children && modelData.depth === 0)
                                     font.italic: !modelData.selectable
                                     color: customFolderItem.highlighted
@@ -1398,6 +1410,7 @@ Kirigami.ApplicationWindow {
                                     text: modelData.subject && modelData.subject.length > 0
                                           ? modelData.subject
                                           : "(Untitled Draft)"
+                                    textFormat: Text.PlainText
                                     elide: Text.ElideRight
                                     Layout.fillWidth: true
                                 }
@@ -1576,7 +1589,7 @@ Kirigami.ApplicationWindow {
                 Controls.SplitView.minimumHeight: 140
                 Controls.SplitView.maximumHeight: 960
                 controller: mailController
-                messages: root.messagesList
+                messages: mainPage.layoutMode !== "compact_two_pane" ? root.messagesList : []
                 folders: root.foldersList
                 appearanceCfg: root.appearanceCfg
                 activeTheme: root.activeTheme
@@ -1641,7 +1654,7 @@ Kirigami.ApplicationWindow {
                 anchors.fill: parent
                 visible: !root.compactShowingReader
                 controller: mailController
-                messages: root.messagesList
+                messages: mainPage.layoutMode === "compact_two_pane" ? root.messagesList : []
                 folders: root.foldersList
                 appearanceCfg: root.appearanceCfg
                 activeTheme: root.activeTheme
@@ -1860,6 +1873,7 @@ Kirigami.ApplicationWindow {
                         wrapMode: Text.Wrap
                         opacity: 0.85
                         text: "Currently running: " + mailController.pendingActionSummary
+                        textFormat: Text.PlainText
                     }
 
                     Controls.Label {
@@ -2029,6 +2043,7 @@ Kirigami.ApplicationWindow {
                     text: mailController.undoBannerVisible
                           ? mailController.undoBannerText
                           : undoBanner.lastBannerText
+                    textFormat: Text.PlainText
                     font.bold: true
                     elide: Text.ElideRight
                 }

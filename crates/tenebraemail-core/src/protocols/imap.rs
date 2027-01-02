@@ -90,6 +90,18 @@ async fn connect_imap(
             .await
             .map_err(|(e, _)| MailError::Imap(format!("IMAP login failed: {e}")))?,
         AuthMethod::OAuth2 => {
+            if account
+                .username
+                .chars()
+                .any(|c| matches!(c, '\x01' | '\r' | '\n' | '\0'))
+                || secret
+                    .chars()
+                    .any(|c| matches!(c, '\x01' | '\r' | '\n' | '\0'))
+            {
+                return Err(MailError::Validation(
+                    "IMAP XOAUTH2 credentials contain illegal control characters".into(),
+                ));
+            }
             let auth = XOAuth2Auth {
                 payload: format!("user={}\x01auth=Bearer {}\x01\x01", account.username, secret),
                 sent: false,
@@ -530,6 +542,36 @@ async fn collect_status_counts_on_session(
     updated_counts
 }
 
+fn validate_imap_uid(uid: &str) -> Result<String> {
+    let trimmed = uid.trim();
+    let parsed: u32 = trimmed
+        .parse()
+        .map_err(|_| MailError::Validation(format!("Invalid IMAP UID: '{trimmed}'")))?;
+    if parsed == 0 {
+        return Err(MailError::Validation("IMAP UID must be non-zero".into()));
+    }
+    Ok(parsed.to_string())
+}
+
+fn validate_imap_uids(uids: &[String]) -> Result<Vec<String>> {
+    uids.iter().map(|u| validate_imap_uid(u)).collect()
+}
+
+fn validate_draft_id(draft_id: &str) -> Result<&str> {
+    let trimmed = draft_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(MailError::Validation(
+            "Invalid draft ID characters".into(),
+        ));
+    }
+    Ok(trimmed)
+}
+
 /// Updates `\Seen` / `\Flagged` / `\Deleted` flags on a remote IMAP message and
 /// immediately checks authoritative `(MESSAGES UNSEEN)` counts for `status_folders`
 /// (e.g. Gmail's `[Gmail]/All Mail` and `INBOX`) on the same IMAP session.
@@ -542,6 +584,7 @@ pub async fn update_remote_flags_and_check_status(
     status_folders: &[String],
     strict_tls: bool,
 ) -> Result<Vec<(String, u32, u32)>> {
+    let remote_uid = validate_imap_uid(remote_uid)?;
     let mut session = connect_imap(account, secret, strict_tls).await?;
     session
         .select(remote_folder)
@@ -563,7 +606,7 @@ pub async fn update_remote_flags_and_check_status(
     }
     let query = format!("FLAGS.SILENT ({})", flag_tokens.join(" "));
     let stream = session
-        .uid_store(remote_uid, &query)
+        .uid_store(&remote_uid, &query)
         .await
         .map_err(|e| MailError::Imap(format!("UID STORE failed: {e}")))?;
     let _: Vec<_> = stream
@@ -572,7 +615,7 @@ pub async fn update_remote_flags_and_check_status(
         .map_err(|e| MailError::Imap(format!("Reading UID STORE response failed: {e}")))?;
 
     if flags.deleted {
-        expunge_uid_on_session(&mut session, remote_uid).await?;
+        expunge_uid_on_session(&mut session, &remote_uid).await?;
     }
 
     let updated_counts =
@@ -597,6 +640,15 @@ pub async fn set_remote_flag_batch_and_check_status(
     if remote_uids.is_empty() {
         return Ok(Vec::new());
     }
+    if !matches!(
+        flag_token,
+        "\\Seen" | "\\Flagged" | "\\Answered" | "\\Deleted" | "\\Draft"
+    ) {
+        return Err(MailError::Validation(format!(
+            "Unsupported IMAP flag token: '{flag_token}'"
+        )));
+    }
+    let valid_uids = validate_imap_uids(remote_uids)?;
     let mut session = connect_imap(account, secret, strict_tls).await?;
     session
         .select(remote_folder)
@@ -605,7 +657,7 @@ pub async fn set_remote_flag_batch_and_check_status(
 
     let op = if add { "+FLAGS.SILENT" } else { "-FLAGS.SILENT" };
     let query = format!("{op} ({flag_token})");
-    for chunk in remote_uids.chunks(150) {
+    for chunk in valid_uids.chunks(150) {
         let uid_set = chunk.join(",");
         let stream = session
             .uid_store(&uid_set, &query)
@@ -662,6 +714,7 @@ pub async fn delete_or_trash_messages_and_check_status(
     if remote_uids.is_empty() {
         return Ok(Vec::new());
     }
+    let valid_uids = validate_imap_uids(remote_uids)?;
     let mut session = connect_imap(account, secret, strict_tls).await?;
     session
         .select(remote_folder)
@@ -670,7 +723,7 @@ pub async fn delete_or_trash_messages_and_check_status(
 
     let move_to_trash = trash_remote_folder.filter(|t| !t.is_empty() && *t != remote_folder);
 
-    for chunk in remote_uids.chunks(150) {
+    for chunk in valid_uids.chunks(150) {
         let uid_set = chunk.join(",");
         if let Some(trash_path) = move_to_trash {
             if let Err(mv_err) = session.uid_mv(&uid_set, trash_path).await {
@@ -813,6 +866,7 @@ pub async fn save_remote_draft(
     previous_uid: Option<&str>,
     strict_tls: bool,
 ) -> Result<(Option<String>, Vec<(String, u32, u32)>)> {
+    let draft_id = validate_draft_id(draft_id)?;
     let mut session = connect_imap(account, secret, strict_tls).await?;
 
     // Collect any prior remote draft UIDs before appending so we replace cleanly without duplicates.
@@ -882,6 +936,7 @@ pub async fn delete_remote_draft(
     remote_uid: Option<&str>,
     strict_tls: bool,
 ) -> Result<Vec<(String, u32, u32)>> {
+    let draft_id = validate_draft_id(draft_id)?;
     let mut session = connect_imap(account, secret, strict_tls).await?;
     session
         .select(drafts_folder)

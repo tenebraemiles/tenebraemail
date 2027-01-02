@@ -43,12 +43,21 @@ Rectangle {
 
     // Multi-message selection state (Ctrl+Click toggle, Shift+Click range, Ctrl+A all, Esc clear)
     property var selectedIds: []
+    property var selectedIdSet: ({})
     property int selectionAnchorIndex: -1
     property int selectionCursorIndex: -1
     property real preservedContentY: 0
     property bool resetScrollPending: false
     readonly property int selectedCount: selectedIds.length > 0 ? selectedIds.length : (controller.selectedMessageId.length > 0 ? 1 : 0)
     readonly property bool isMultiSelected: selectedIds.length > 1
+
+    onSelectedIdsChanged: {
+        var map = {}
+        for (var i = 0; i < selectedIds.length; i++) {
+            map[selectedIds[i]] = true
+        }
+        selectedIdSet = map
+    }
 
     Connections {
         target: controller
@@ -89,7 +98,7 @@ Rectangle {
 
     function isMessageSelected(msgId) {
         if (selectedIds.length > 0) {
-            return selectedIds.indexOf(msgId) !== -1
+            return !!selectedIdSet[msgId]
         }
         return msgId === controller.selectedMessageId
     }
@@ -374,7 +383,8 @@ Rectangle {
 
     color: (activeTheme && !activeTheme.follow_system) ? activeTheme.view_bg : Kirigami.Theme.backgroundColor
 
-    Kirigami.Theme.inherit: !activeTheme || activeTheme.follow_system
+    Kirigami.Theme.colorSet: Kirigami.Theme.View
+    Kirigami.Theme.inherit: false
     Kirigami.Theme.backgroundColor: (!activeTheme || activeTheme.follow_system) ? undefined : activeTheme.view_bg
     Kirigami.Theme.alternateBackgroundColor: (!activeTheme || activeTheme.follow_system) ? undefined : activeTheme.alternate_bg
     Kirigami.Theme.textColor: (!activeTheme || activeTheme.follow_system) ? undefined : activeTheme.text
@@ -546,35 +556,41 @@ Rectangle {
             if (activeFilter === "attachments" && !m.has_attachments) continue
             out.push(m)
         }
-        if (isTableMode) {
+        if (isTableMode && out.length > 1) {
             var key = sortKey
             var dir = sortAsc ? 1 : -1
-            out.sort(function(a, b) {
-                var cmp = 0
+            // Precompute sort keys once (O(N)) instead of calling Date.parse / regex O(N log N) times.
+            var decorated = new Array(out.length)
+            for (var j = 0; j < out.length; j++) {
+                var item = out[j]
+                var ts = Date.parse(item.date || "") || 0
+                var kVal = ts
                 if (key === "subject") {
-                    cmp = displaySubject(a.subject).toLowerCase().localeCompare(displaySubject(b.subject).toLowerCase())
+                    kVal = displaySubject(item.subject).toLowerCase()
                 } else if (key === "correspondents") {
-                    cmp = singleLineText(correspondentName(a)).toLowerCase().localeCompare(singleLineText(correspondentName(b)).toLowerCase())
+                    kVal = singleLineText(correspondentName(item)).toLowerCase()
                 } else if (key === "size") {
-                    cmp = (a.size_bytes || 0) - (b.size_bytes || 0)
+                    kVal = item.size_bytes || 0
                 } else if (key === "attachments") {
-                    cmp = (a.has_attachments ? 1 : 0) - (b.has_attachments ? 1 : 0)
+                    kVal = item.has_attachments ? 1 : 0
                 } else if (key === "starred") {
-                    cmp = ((a.flags && a.flags.flagged) ? 1 : 0) - ((b.flags && b.flags.flagged) ? 1 : 0)
+                    kVal = (item.flags && item.flags.flagged) ? 1 : 0
                 } else if (key === "read") {
-                    cmp = ((a.flags && !a.flags.seen) ? 1 : 0) - ((b.flags && !b.flags.seen) ? 1 : 0)
-                } else {
-                    var ta = Date.parse(a.date || "") || 0
-                    var tb = Date.parse(b.date || "") || 0
-                    cmp = ta - tb
+                    kVal = (item.flags && !item.flags.seen) ? 1 : 0
                 }
+                decorated[j] = { msg: item, k: kVal, ts: ts }
+            }
+            var isStringKey = (key === "subject" || key === "correspondents")
+            decorated.sort(function(a, b) {
+                var cmp = isStringKey ? a.k.localeCompare(b.k) : (a.k - b.k)
                 if (cmp === 0) {
-                    var da = Date.parse(a.date || "") || 0
-                    var db = Date.parse(b.date || "") || 0
-                    return db - da
+                    return b.ts - a.ts
                 }
                 return cmp * dir
             })
+            for (var s = 0; s < decorated.length; s++) {
+                out[s] = decorated[s].msg
+            }
         }
         return out
     }
@@ -597,11 +613,28 @@ Rectangle {
                     Controls.ToolTip.visible: hovered
                     onClicked: pane.toggleSidebarRequested()
                 }
+                Timer {
+                    id: searchDebounceTimer
+                    interval: 180
+                    repeat: false
+                    onTriggered: controller.searchMessages(searchField.text)
+                }
                 Kirigami.SearchField {
                     id: searchField
                     Layout.fillWidth: true
                     placeholderText: "Search encrypted cache…"
-                    onTextChanged: controller.searchMessages(text)
+                    onTextChanged: {
+                        if (text.length === 0) {
+                            searchDebounceTimer.stop()
+                            controller.searchMessages("")
+                        } else {
+                            searchDebounceTimer.restart()
+                        }
+                    }
+                    onAccepted: {
+                        searchDebounceTimer.stop()
+                        controller.searchMessages(text)
+                    }
                 }
             }
 
@@ -1087,12 +1120,20 @@ Rectangle {
             boundsBehavior: Flickable.StopAtBounds
             model: pane.filteredMessages
             property bool restoringScroll: false
+            property bool scrollRestoreScheduled: false
             Controls.ScrollBar.vertical: Controls.ScrollBar {
                 id: listScrollBar
                 policy: Controls.ScrollBar.AsNeeded
             }
 
+            function scheduleRestoreOrClampScroll() {
+                if (scrollRestoreScheduled) return
+                scrollRestoreScheduled = true
+                Qt.callLater(restoreOrClampScroll)
+            }
+
             function restoreOrClampScroll() {
+                scrollRestoreScheduled = false
                 restoringScroll = true
                 var targetY = pane.resetScrollPending ? 0 : pane.preservedContentY
                 pane.resetScrollPending = false
@@ -1131,9 +1172,9 @@ Rectangle {
                     maybeAutoloadMore()
                 }
             }
-            onModelChanged: Qt.callLater(restoreOrClampScroll)
-            onCountChanged: Qt.callLater(restoreOrClampScroll)
-            onContentHeightChanged: Qt.callLater(restoreOrClampScroll)
+            onModelChanged: scheduleRestoreOrClampScroll()
+            onCountChanged: scheduleRestoreOrClampScroll()
+            onContentHeightChanged: scheduleRestoreOrClampScroll()
 
             footer: Item {
                 width: listView.width
@@ -1564,6 +1605,7 @@ Rectangle {
 
     Controls.Menu {
         id: rowContextMenu
+        popupType: Controls.Popup.Item
 
         Controls.MenuItem {
             enabled: false
@@ -1634,6 +1676,7 @@ Rectangle {
 
         Controls.Menu {
             id: moveToMenu
+            popupType: Controls.Popup.Item
             title: pane.isMultiSelected
                    ? ("Move " + pane.selectedIds.length + " Messages to")
                    : "Move to"

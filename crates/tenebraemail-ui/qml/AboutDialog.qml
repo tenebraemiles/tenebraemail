@@ -61,7 +61,7 @@ Controls.Dialog {
                         Controls.Label {
                             id: verLabel
                             anchors.centerIn: parent
-                            text: "v" + (controller.appVersion || "0.4.5")
+                            text: "v" + (controller.appVersion || "0.4.6")
                             color: Kirigami.Theme.highlightedTextColor
                             font.bold: true
                             font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
@@ -115,7 +115,7 @@ Controls.Dialog {
 
                         Controls.Label {
                             Kirigami.FormData.label: "Version:"
-                            text: controller.appVersion || "0.4.5"
+                            text: controller.appVersion || "0.4.6"
                             font.bold: true
                         }
                         Controls.Label {
@@ -126,7 +126,7 @@ Controls.Dialog {
                             Kirigami.FormData.label: "Source Code:"
                             text: "<a href=\"" + aboutDlg.repoUrl + "\">" + aboutDlg.repoUrl + "</a>"
                             textFormat: Text.RichText
-                            onLinkActivated: function(link) { Qt.openUrlExternally(link) }
+                            onLinkActivated: function(link) { controller.openExternalUrl(link) }
                             MouseArea {
                                 anchors.fill: parent
                                 acceptedButtons: Qt.NoButton
@@ -170,6 +170,14 @@ Controls.Dialog {
                         text: (typeof tenebraeWebEngineEnabled !== "undefined" && tenebraeWebEngineEnabled)
                               ? "QtWebEngineQuick (sandboxed, JS disabled)"
                               : "Qt Quick Rich Text fallback"
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
+                    Controls.Label {
+                        Kirigami.FormData.label: "Graphics:"
+                        text: (typeof tenebraeGraphicsBackend !== "undefined" && tenebraeGraphicsBackend)
+                              ? tenebraeGraphicsBackend
+                              : "GPU Hardware Accelerated"
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
                     }
@@ -224,14 +232,14 @@ Controls.Dialog {
                     Controls.Label {
                         text: "Full license text: <a href=\"" + aboutDlg.licenseUrl + "\">gnu.org/licenses/gpl-3.0.html</a>"
                         textFormat: Text.RichText
-                        onLinkActivated: function(link) { Qt.openUrlExternally(link) }
+                        onLinkActivated: function(link) { controller.openExternalUrl(link) }
                     }
 
                     Controls.Label {
                         text: "Third-party credits & full license texts (Qt 6, KDE Frameworks 6, Kirigami 6, Breeze Icons, CXX-Qt, SQLite, and all compiled Rust crates): <a href=\"" + aboutDlg.repoUrl + "/blob/main/THIRD-PARTY-NOTICES.md\">THIRD-PARTY-NOTICES.md</a> (also included in installed packages)."
                         font.pointSize: Kirigami.Theme.smallFont.pointSize > 0 ? Kirigami.Theme.smallFont.pointSize : 9
                         textFormat: Text.RichText
-                        onLinkActivated: function(link) { Qt.openUrlExternally(link) }
+                        onLinkActivated: function(link) { controller.openExternalUrl(link) }
                         opacity: 0.78
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
@@ -246,7 +254,7 @@ Controls.Dialog {
                 text: "GitHub Repository"
                 icon.name: "internet-web-browser"
                 flat: true
-                onClicked: Qt.openUrlExternally(aboutDlg.repoUrl)
+                onClicked: controller.openExternalUrl(aboutDlg.repoUrl)
             }
             Item { Layout.fillWidth: true }
             Controls.Button {

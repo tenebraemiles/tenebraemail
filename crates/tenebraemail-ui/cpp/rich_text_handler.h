@@ -2,6 +2,7 @@
 
 #include <QColor>
 #include <QObject>
+#include <QPointer>
 #include <QQuickTextDocument>
 #include <QString>
 #include <QTextCursor>
@@ -85,7 +86,7 @@ private:
     QTextCursor activeCursor() const;
     void mergeCharFormat(const QTextCharFormat& fmt);
 
-    QQuickTextDocument* m_document = nullptr;
+    QPointer<QQuickTextDocument> m_document;
     int m_cursorPosition = 0;
     int m_selectionStart = 0;
     int m_selectionEnd = 0;

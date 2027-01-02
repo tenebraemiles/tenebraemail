@@ -15,6 +15,7 @@ int tenebrae_run_qt_app(
     const char* main_qml_url
 );
 void tenebrae_send_kde_notification(const char* title, const char* body);
+bool tenebrae_open_external_url(const char* url);
 bool tenebrae_has_kf6(void);
 void tenebrae_apply_palette(
     bool follow_system,

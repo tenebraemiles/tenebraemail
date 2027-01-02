@@ -4,8 +4,10 @@
 
 #include <QApplication>
 #include <QColor>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
+#include <QFileDevice>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QIcon>
@@ -14,6 +16,9 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
+#include <QQuickWindow>
+#include <QSGRendererInterface>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QString>
 #include <QStyle>
@@ -25,6 +30,9 @@
 #include <QWindow>
 #include <QtGlobal>
 #include <QtQml>
+#if QT_CONFIG(vulkan)
+#include <QVulkanInstance>
+#endif
 
 #ifdef TENEBRAE_HAS_QT_WEBENGINE
 #include <QtWebEngineQuick>
@@ -63,7 +71,6 @@ namespace {
 QtMessageHandler g_prev_qt_msg_handler = nullptr;
 QPointer<TrayManager> g_tray_manager;
 QString g_last_temp_scheme_path;
-int g_scheme_generation = 0;
 
 void tenebrae_qt_message_handler(
     QtMsgType type,
@@ -136,17 +143,26 @@ QString writeDynamicKdeColorScheme(
     const QColor cNegative = isDark ? QColor(218, 68, 83) : QColor(218, 68, 83);
     const QColor cVisited = isDark ? QColor(155, 89, 182) : QColor(155, 89, 182);
 
-    const QString tempDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
-    QDir().mkpath(tempDir);
-    const QString nextPath = QDir(tempDir).filePath(
-        QStringLiteral("tenebraemail-theme-%1-%2.colors")
-            .arg(QCoreApplication::applicationPid())
-            .arg(++g_scheme_generation));
+    // Store the dynamic color scheme inside the user-private CacheLocation rather than
+    // world-writable TempLocation, and reuse a single fixed filename so KSharedConfig does
+    // not accumulate cached config entries across theme switches.
+    const QString baseDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    const QString themeDirPath = QDir(baseDir).filePath(QStringLiteral("themes"));
+    QDir().mkpath(themeDirPath);
+#ifndef Q_OS_WIN
+    QFile::setPermissions(
+        themeDirPath,
+        QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+#endif
+    const QString nextPath = QDir(themeDirPath).filePath(QStringLiteral("active-theme.colors"));
 
     QFile f(nextPath);
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
         return QString();
     }
+#ifndef Q_OS_WIN
+    f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+#endif
 
     QTextStream out(&f);
     out << "[General]\n"
@@ -203,8 +219,13 @@ QString writeDynamicKdeColorScheme(
 
     f.close();
 
-    cleanupTempColorScheme();
     g_last_temp_scheme_path = nextPath;
+#if defined(TENEBRAE_HAS_KF6_COLORSCHEME) && defined(TENEBRAE_HAS_KF6_CONFIGCORE)
+    // Force KSharedConfig to reload our single reused scheme path cleanly in place.
+    if (auto cfg = KSharedConfig::openConfig(nextPath)) {
+        cfg->reparseConfiguration();
+    }
+#endif
     return nextPath;
 }
 
@@ -246,24 +267,128 @@ void applyPaletteToAppAndWidgets(const QPalette& pal) {
 
 void applyWindowsSystemBreezeScheme() {
 #ifdef Q_OS_WIN
-    if (auto* hints = QGuiApplication::styleHints()) {
-        hints->setColorScheme(Qt::ColorScheme::Unknown);
+    // Query Windows 11's actual Light/Dark preference and DWM AccentColor directly from
+    // the registry so switching back to "System" from any custom theme is always exact.
+    QSettings personalize(
+        QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        QSettings::NativeFormat);
+    const bool osDark = personalize.value(QStringLiteral("AppsUseLightTheme"), 1).toInt() == 0;
+
+    QColor accent = osDark ? QColor(QStringLiteral("#3daee9")) : QColor(QStringLiteral("#0078d4"));
+    QSettings dwm(
+        QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\DWM"),
+        QSettings::NativeFormat);
+    if (dwm.contains(QStringLiteral("AccentColor"))) {
+        const quint32 abgr = dwm.value(QStringLiteral("AccentColor")).toUInt();
+        const int r = static_cast<int>(abgr & 0xFFu);
+        const int g = static_cast<int>((abgr >> 8) & 0xFFu);
+        const int b = static_cast<int>((abgr >> 16) & 0xFFu);
+        const QColor winAccent(r, g, b);
+        if (winAccent.isValid() && (r + g + b) > 30 && (r + g + b) < 735) {
+            accent = winAccent;
+        }
     }
-    const bool osDark = QGuiApplication::styleHints()
-        && (QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark);
-    const QString schemePath = locateBundledBreezeScheme(osDark);
+
+    const qreal accentLum = 0.2126 * accent.redF() + 0.7152 * accent.greenF() + 0.0722 * accent.blueF();
+    const QColor accentText = accentLum > 0.52 ? QColor(QStringLiteral("#111111")) : QColor(QStringLiteral("#ffffff"));
+
+    const QColor cWindow = osDark ? QColor(QStringLiteral("#202020")) : QColor(QStringLiteral("#f3f3f3"));
+    const QColor cView   = osDark ? QColor(QStringLiteral("#191919")) : QColor(QStringLiteral("#ffffff"));
+    const QColor cAlt    = osDark ? QColor(QStringLiteral("#2b2b2b")) : QColor(QStringLiteral("#e8e8e8"));
+    const QColor cText   = osDark ? QColor(QStringLiteral("#f3f3f3")) : QColor(QStringLiteral("#1a1a1a"));
+    const QColor cMuted  = osDark ? QColor(QStringLiteral("#a0a0a0")) : QColor(QStringLiteral("#5f5f5f"));
+    const QColor cButton = osDark ? cAlt : cView;
+
+    if (auto* hints = QGuiApplication::styleHints()) {
+        hints->setColorScheme(osDark ? Qt::ColorScheme::Dark : Qt::ColorScheme::Light);
+    }
+
+    const QString schemePath = writeDynamicKdeColorScheme(
+        cWindow, cView, cAlt, cText, cMuted, accent, accentText);
     if (!schemePath.isEmpty()) {
         qApp->setProperty("KDE_COLOR_SCHEME_PATH", schemePath);
-#if defined(TENEBRAE_HAS_KF6_COLORSCHEME) && defined(TENEBRAE_HAS_KF6_CONFIGCORE)
-        const QPalette pal = KColorScheme::createApplicationPalette(
-            KSharedConfig::openConfig(schemePath));
-        applyPaletteToAppAndWidgets(pal);
-        return;
-#endif
     }
-    qApp->setProperty("KDE_COLOR_SCHEME_PATH", QVariant());
-    applyPaletteToAppAndWidgets(QPalette());
+
+    QPalette pal(cButton, cWindow);
+#if defined(TENEBRAE_HAS_KF6_COLORSCHEME) && defined(TENEBRAE_HAS_KF6_CONFIGCORE)
+    if (!schemePath.isEmpty()) {
+        pal = KColorScheme::createApplicationPalette(KSharedConfig::openConfig(schemePath));
+    }
 #endif
+    for (QPalette::ColorGroup grp : {QPalette::Active, QPalette::Inactive}) {
+        pal.setColor(grp, QPalette::Window, cWindow);
+        pal.setColor(grp, QPalette::WindowText, cText);
+        pal.setColor(grp, QPalette::Base, cView);
+        pal.setColor(grp, QPalette::AlternateBase, cAlt);
+        pal.setColor(grp, QPalette::Text, cText);
+        pal.setColor(grp, QPalette::PlaceholderText, cMuted);
+        pal.setColor(grp, QPalette::Button, cButton);
+        pal.setColor(grp, QPalette::ButtonText, cText);
+        pal.setColor(grp, QPalette::BrightText, accentText);
+        pal.setColor(grp, QPalette::Highlight, accent);
+        pal.setColor(grp, QPalette::HighlightedText, accentText);
+        pal.setColor(grp, QPalette::Link, accent);
+        pal.setColor(grp, QPalette::ToolTipBase, cAlt);
+        pal.setColor(grp, QPalette::ToolTipText, cText);
+    }
+    pal.setColor(QPalette::Disabled, QPalette::Window, cWindow);
+    pal.setColor(QPalette::Disabled, QPalette::Base, cView);
+    pal.setColor(QPalette::Disabled, QPalette::Button, cButton);
+    pal.setColor(QPalette::Disabled, QPalette::Text, cMuted);
+    pal.setColor(QPalette::Disabled, QPalette::ButtonText, cMuted);
+    pal.setColor(QPalette::Disabled, QPalette::WindowText, cMuted);
+
+    applyPaletteToAppAndWidgets(pal);
+#endif
+}
+
+void configureHardwareAcceleration() {
+    // Respect explicit user/environment override (e.g. QSG_RHI_BACKEND=vulkan|d3d11|opengl|software).
+    if (!qEnvironmentVariableIsEmpty("QSG_RHI_BACKEND")) {
+        return;
+    }
+
+    const QString platform = QGuiApplication::platformName();
+    if (platform == QLatin1String("offscreen") || platform == QLatin1String("minimal")) {
+        return;
+    }
+
+#ifdef Q_OS_WIN
+    // On Windows, prefer Direct3D 11 for zero-copy ANGLE/DXGI texture sharing with QtWebEngine,
+    // or Vulkan when compiled into Qt and Direct3D 11 is not preferred.
+    QQuickWindow::setGraphicsApi(QSGRendererInterface::Direct3D11);
+#elif defined(Q_OS_LINUX)
+    // On Linux (Wayland & X11), prefer Vulkan hardware acceleration when compiled into Qt
+    // and supported by a working GPU Vulkan ICD; fall back cleanly to OpenGL otherwise.
+#if QT_CONFIG(vulkan)
+    QVulkanInstance vkProbe;
+    if (vkProbe.create()) {
+        vkProbe.destroy();
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
+        return;
+    }
+#endif
+    QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
+#endif
+}
+
+QString graphicsBackendDisplayName() {
+    switch (QQuickWindow::graphicsApi()) {
+    case QSGRendererInterface::Direct3D11:
+        return QStringLiteral("Direct3D 11 (Hardware Accelerated)");
+    case QSGRendererInterface::Direct3D12:
+        return QStringLiteral("Direct3D 12 (Hardware Accelerated)");
+    case QSGRendererInterface::Vulkan:
+        return QStringLiteral("Vulkan (Hardware Accelerated)");
+    case QSGRendererInterface::OpenGL:
+        return QStringLiteral("OpenGL (Hardware Accelerated)");
+    case QSGRendererInterface::Metal:
+        return QStringLiteral("Metal (Hardware Accelerated)");
+    case QSGRendererInterface::Software:
+        return QStringLiteral("Software Rasterizer");
+    default:
+        return QStringLiteral("Auto (GPU Hardware Accelerated)");
+    }
 }
 } // namespace
 
@@ -279,11 +404,16 @@ void tenebrae_pre_init_qt(void) {
     KIconTheme::initTheme();
 #endif
 #ifdef TENEBRAE_HAS_QT_WEBENGINE
-#ifndef Q_OS_WIN
+#ifdef Q_OS_WIN
+    // On Windows, enable full GPU hardware acceleration (Direct3D11/ANGLE + GPU rasterization
+    // + zero-copy textures) unless overridden via QTWEBENGINE_CHROMIUM_FLAGS.
+    if (qEnvironmentVariableIsEmpty("QTWEBENGINE_CHROMIUM_FLAGS")) {
+        qputenv("QTWEBENGINE_CHROMIUM_FLAGS",
+                "--enable-gpu-rasterization --enable-zero-copy --ignore-gpu-blocklist");
+    }
+#else
     // On Linux/Wayland/NVIDIA, disabling Chromium's GPU process avoids GBM-to-Vulkan
     // fallback warnings and Wayland WebEngine glitches while saving memory.
-    // On Windows, let Chromium use native Direct3D/ANGLE shared textures to avoid
-    // software-compositor glitches when toggling the reading pane background.
     // Users can still override this explicitly via QTWEBENGINE_CHROMIUM_FLAGS.
     if (qEnvironmentVariableIsEmpty("QTWEBENGINE_CHROMIUM_FLAGS")) {
         qputenv("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu");
@@ -295,25 +425,13 @@ void tenebrae_pre_init_qt(void) {
 
 void tenebrae_init_kde_frameworks(const char* app_name, const char* version) {
     const QString qAppName = QString::fromUtf8(app_name ? app_name : "tenebraemail");
-    const QString qVersion = QString::fromUtf8(version ? version : "0.4.5");
+    const QString qVersion = QString::fromUtf8(version ? version : "0.4.6");
 
 #ifdef TENEBRAE_HAS_KF6_BREEZEICONS
     BreezeIcons::initIcons();
 #endif
 #ifdef TENEBRAE_HAS_KF6_ICONTHEMES
     KIconTheme::initTheme();
-#endif
-#ifdef Q_OS_WIN
-    // Use the bundled KDE Breeze widget style on Windows so org.kde.desktop
-    // (qqc2-desktop-style) matches KDE Plasma's native look across all themes.
-    if (qEnvironmentVariableIsEmpty("QT_STYLE_OVERRIDE")
-        && QStyleFactory::keys().contains(QStringLiteral("breeze"), Qt::CaseInsensitive)) {
-        QApplication::setStyle(QStringLiteral("breeze"));
-    }
-    if (QIcon::themeName().isEmpty() || QIcon::themeName() == QLatin1String("hicolor")) {
-        QIcon::setThemeName(QStringLiteral("breeze"));
-    }
-    applyWindowsSystemBreezeScheme();
 #endif
 
     // Prefer native KDE desktop QQC2 style when available (Linux Plasma & KDE on Windows).
@@ -327,6 +445,8 @@ void tenebrae_init_kde_frameworks(const char* app_name, const char* version) {
 
     const QIcon appIcon = buildMultiSizeAppIcon();
 
+    // Register application metadata BEFORE calling QStandardPaths::CacheLocation so
+    // dynamic theme files always resolve to the exact same private app cache directory.
 #ifdef TENEBRAE_HAS_KF6_COREADDONS
     KAboutData aboutData(
         qAppName,
@@ -349,6 +469,19 @@ void tenebrae_init_kde_frameworks(const char* app_name, const char* version) {
     QCoreApplication::setApplicationName(QStringLiteral("TenebraeMail"));
     QCoreApplication::setApplicationVersion(qVersion);
     QCoreApplication::setOrganizationDomain(QStringLiteral("tenebraemail.org"));
+#endif
+
+#ifdef Q_OS_WIN
+    // Use the bundled KDE Breeze widget style on Windows so org.kde.desktop
+    // (qqc2-desktop-style) matches KDE Plasma's native look across all themes.
+    if (qEnvironmentVariableIsEmpty("QT_STYLE_OVERRIDE")
+        && QStyleFactory::keys().contains(QStringLiteral("breeze"), Qt::CaseInsensitive)) {
+        QApplication::setStyle(QStringLiteral("breeze"));
+    }
+    if (QIcon::themeName().isEmpty() || QIcon::themeName() == QLatin1String("hicolor")) {
+        QIcon::setThemeName(QStringLiteral("breeze"));
+    }
+    applyWindowsSystemBreezeScheme();
 #endif
 
     QGuiApplication::setWindowIcon(appIcon);
@@ -383,6 +516,8 @@ void tenebrae_attach_kde_qml_context(void* qml_engine_ptr) {
 #else
     engine->rootContext()->setContextProperty(QStringLiteral("tenebraeWebEngineEnabled"), false);
 #endif
+    engine->rootContext()->setContextProperty(
+        QStringLiteral("tenebraeGraphicsBackend"), graphicsBackendDisplayName());
 
     auto* tray = new TrayManager(engine);
     g_tray_manager = tray;
@@ -399,6 +534,7 @@ int tenebrae_run_qt_app(
     tenebrae_pre_init_qt();
 
     QApplication app(argc, argv);
+    configureHardwareAcceleration();
     tenebrae_init_kde_frameworks(app_name, version);
 
     QQmlApplicationEngine engine;
@@ -430,7 +566,9 @@ void tenebrae_send_kde_notification(const char* title, const char* body) {
 #ifdef TENEBRAE_HAS_KF6_NOTIFICATIONS
     auto* notification = new KNotification(QStringLiteral("newMail"));
     notification->setTitle(qTitle);
-    notification->setText(qBody);
+    // KNotification renders a subset of HTML in notification text; escape untrusted
+    // sender/subject content so remote mail headers cannot inject markup.
+    notification->setText(qBody.toHtmlEscaped());
     const QIcon notifIcon(QStringLiteral(":/icons/tenebraemail-tray-unread.svg"));
     if (!notifIcon.isNull()) {
         notification->setPixmap(notifIcon.pixmap(64, 64));
@@ -443,6 +581,23 @@ void tenebrae_send_kde_notification(const char* title, const char* body) {
     Q_UNUSED(qTitle);
     Q_UNUSED(qBody);
 #endif
+}
+
+bool tenebrae_open_external_url(const char* url) {
+    if (!url || !*url) {
+        return false;
+    }
+    const QUrl parsed = QUrl::fromEncoded(QByteArray(url));
+    if (!parsed.isValid()) {
+        return false;
+    }
+    const QString scheme = parsed.scheme().toLower();
+    if (scheme != QLatin1String("http")
+        && scheme != QLatin1String("https")
+        && scheme != QLatin1String("mailto")) {
+        return false;
+    }
+    return QDesktopServices::openUrl(parsed);
 }
 
 bool tenebrae_has_kf6(void) {

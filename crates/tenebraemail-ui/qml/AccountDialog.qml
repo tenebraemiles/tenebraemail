@@ -533,7 +533,7 @@ Controls.Dialog {
                             text: "Browser didn't open? Click here to open sign-in URL"
                             flat: true
                             icon.name: "link"
-                            onClicked: Qt.openUrlExternally(dlg.pendingBrowserUrl)
+                            onClicked: controller.openExternalUrl(dlg.pendingBrowserUrl)
                         }
 
                         Controls.Label {

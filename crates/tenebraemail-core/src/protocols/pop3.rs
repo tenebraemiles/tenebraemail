@@ -10,6 +10,9 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::client::TlsStream;
 
+/// Maximum size of a single POP3 multiline response (64 MiB) to guard against OOM.
+const MAX_POP3_MULTILINE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Async POP3 (RFC 1939) + STLS (RFC 2595) client over TLS.
 pub struct Pop3Client {
     reader: BufReader<TlsStream<TcpStream>>,
@@ -76,6 +79,18 @@ impl Pop3Client {
                     .await?;
             }
             AuthMethod::OAuth2 => {
+                if account
+                    .username
+                    .chars()
+                    .any(|c| matches!(c, '\x01' | '\r' | '\n' | '\0'))
+                    || password
+                        .chars()
+                        .any(|c| matches!(c, '\x01' | '\r' | '\n' | '\0'))
+                {
+                    return Err(MailError::Validation(
+                        "POP3 XOAUTH2 credentials contain illegal control characters".into(),
+                    ));
+                }
                 let xoauth = format!("user={}\x01auth=Bearer {}\x01\x01", account.username, password);
                 let encoded = B64.encode(xoauth.as_bytes());
                 client
@@ -159,11 +174,17 @@ impl Pop3Client {
                 break;
             }
             // RFC 1939 byte-stuffing: leading ".." becomes "."
-            if line.starts_with(b"..") {
-                buf.extend_from_slice(&line[1..]);
+            let slice = if line.starts_with(b"..") {
+                &line[1..]
             } else {
-                buf.extend_from_slice(&line);
+                &line[..]
+            };
+            if buf.len().saturating_add(slice.len()) > MAX_POP3_MULTILINE_BYTES {
+                return Err(MailError::Pop3(
+                    "POP3 multiline response exceeded 64 MiB safety limit".into(),
+                ));
             }
+            buf.extend_from_slice(slice);
         }
         Ok(buf)
     }

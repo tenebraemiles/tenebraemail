@@ -70,7 +70,55 @@ void TrayManager::applyPalette(const QPalette& palette) {
     if (!m_menu) {
         return;
     }
+    const QColor bg = palette.color(QPalette::Window);
+    const QColor fg = palette.color(QPalette::WindowText);
+    const QColor accent = palette.color(QPalette::Highlight);
+    const QColor accentText = palette.color(QPalette::HighlightedText);
+    const QString paletteKey = QStringLiteral("%1|%2|%3|%4")
+        .arg(bg.name(), fg.name(), accent.name(), accentText.name());
+    if (paletteKey == m_lastPaletteKey) {
+        return;
+    }
+    m_lastPaletteKey = paletteKey;
+
     m_menu->setPalette(palette);
+#ifdef Q_OS_WIN
+    const bool isDark = bg.lightnessF() < 0.5;
+    const QColor border = isDark ? bg.lighter(155) : bg.darker(125);
+    const QColor hoverBg = isDark
+        ? QColor(accent.red(), accent.green(), accent.blue(), 190)
+        : accent;
+    const QString qss = QStringLiteral(
+        "QMenu {"
+        "  background-color: %1;"
+        "  color: %2;"
+        "  border: 1px solid %3;"
+        "  border-radius: 6px;"
+        "  padding: 4px;"
+        "}"
+        "QMenu::item {"
+        "  padding: 6px 24px 6px 10px;"
+        "  margin: 1px 2px;"
+        "  border-radius: 4px;"
+        "  background-color: transparent;"
+        "  color: %2;"
+        "}"
+        "QMenu::item:selected {"
+        "  background-color: %4;"
+        "  color: %5;"
+        "}"
+        "QMenu::separator {"
+        "  height: 1px;"
+        "  background: %3;"
+        "  margin: 4px 8px;"
+        "}"
+        "QMenu::icon {"
+        "  padding-left: 6px;"
+        "}")
+        .arg(bg.name(), fg.name(), border.name(),
+             hoverBg.name(QColor::HexArgb), accentText.name());
+    m_menu->setStyleSheet(qss);
+#endif
     if (auto* st = m_menu->style()) {
         st->unpolish(m_menu);
         st->polish(m_menu);
@@ -117,6 +165,10 @@ QMenu* TrayManager::buildContextMenu() {
         QStringLiteral("Quit TenebraeMail"));
     connect(m_quitAction, &QAction::triggered, this, &TrayManager::quitRequested);
 
+    connect(menu, &QMenu::aboutToShow, this, [this]() {
+        applyPalette(QApplication::palette());
+    });
+
     return menu;
 }
 
@@ -128,22 +180,34 @@ void TrayManager::createTray() {
         return;
     }
 
-    m_menu = buildContextMenu();
+#ifndef TENEBRAE_HAS_KF6_STATUSNOTIFIERITEM
+    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
+        return;
+    }
+#endif
 
-    const QIcon normalIcon = buildMultiSizeTrayIcon(QStringLiteral(":/icons/tenebraemail-tray.svg"));
-    const QIcon unreadIcon = buildMultiSizeTrayIcon(QStringLiteral(":/icons/tenebraemail-tray-unread.svg"));
+    m_lastPaletteKey.clear();
+    m_menu = buildContextMenu();
+    applyPalette(QApplication::palette());
+
+    if (m_normalIcon.isNull()) {
+        m_normalIcon = buildMultiSizeTrayIcon(QStringLiteral(":/icons/tenebraemail-tray.svg"));
+    }
+    if (m_unreadIcon.isNull()) {
+        m_unreadIcon = buildMultiSizeTrayIcon(QStringLiteral(":/icons/tenebraemail-tray-unread.svg"));
+    }
 
 #ifdef TENEBRAE_HAS_KF6_STATUSNOTIFIERITEM
     auto* sni = new KStatusNotifierItem(QStringLiteral("org.tenebraemail.app"), this);
     sni->setCategory(KStatusNotifierItem::Communications);
     sni->setTitle(QStringLiteral("TenebraeMail"));
-    if (!normalIcon.isNull()) {
-        sni->setIconByPixmap(normalIcon);
+    if (!m_normalIcon.isNull()) {
+        sni->setIconByPixmap(m_normalIcon);
     } else {
         sni->setIconByName(QStringLiteral("org.tenebraemail.app"));
     }
-    if (!unreadIcon.isNull()) {
-        sni->setAttentionIconByPixmap(unreadIcon);
+    if (!m_unreadIcon.isNull()) {
+        sni->setAttentionIconByPixmap(m_unreadIcon);
     } else {
         sni->setAttentionIconByName(QStringLiteral("mail-unread-new"));
     }
@@ -154,31 +218,32 @@ void TrayManager::createTray() {
     });
     m_sni = sni;
 #else
-    if (QSystemTrayIcon::isSystemTrayAvailable()) {
-        auto* tray = new QSystemTrayIcon(this);
-        tray->setIcon(normalIcon.isNull() ? QIcon::fromTheme(QStringLiteral("internet-mail")) : normalIcon);
-        tray->setContextMenu(m_menu);
-        connect(tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
-            if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
-                emit toggleWindowRequested();
-            }
-        });
-        tray->show();
-        m_qtTray = tray;
-    }
+    auto* tray = new QSystemTrayIcon(this);
+    tray->setIcon(m_normalIcon.isNull() ? QIcon::fromTheme(QStringLiteral("internet-mail")) : m_normalIcon);
+    tray->setContextMenu(m_menu);
+    connect(tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
+            emit toggleWindowRequested();
+        }
+    });
+    tray->show();
+    m_qtTray = tray;
 #endif
 
     updateTrayVisuals();
 }
 
 void TrayManager::destroyTray() {
+    m_lastPaletteKey.clear();
 #ifdef TENEBRAE_HAS_KF6_STATUSNOTIFIERITEM
     if (m_sni) {
+        m_sni->setContextMenu(nullptr);
         m_sni->deleteLater();
         m_sni = nullptr;
     }
 #endif
     if (m_qtTray) {
+        m_qtTray->setContextMenu(nullptr);
         m_qtTray->hide();
         m_qtTray->deleteLater();
         m_qtTray = nullptr;
@@ -193,10 +258,7 @@ void TrayManager::updateTrayVisuals() {
     const QString subtitle = m_unreadCount > 0
         ? QStringLiteral("%1 unread message(s)").arg(m_unreadCount)
         : QStringLiteral("No unread messages");
-    const QIcon activeIcon = buildMultiSizeTrayIcon(
-        m_unreadCount > 0
-            ? QStringLiteral(":/icons/tenebraemail-tray-unread.svg")
-            : QStringLiteral(":/icons/tenebraemail-tray.svg"));
+    const QIcon& activeIcon = m_unreadCount > 0 ? m_unreadIcon : m_normalIcon;
 
 #ifdef TENEBRAE_HAS_KF6_STATUSNOTIFIERITEM
     if (m_sni) {

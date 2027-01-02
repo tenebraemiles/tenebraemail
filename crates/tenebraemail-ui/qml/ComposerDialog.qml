@@ -261,6 +261,15 @@ Kirigami.ApplicationWindow {
         controller.sendDraftJson(payload)
     }
 
+    function escapeHtmlAttr(str) {
+        return String(str || "")
+            .replace(/&/g, "&amp;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+    }
+
     function addAttachmentFromUrl(urlStr, isInline) {
         var jsonStr = controller.inspectAttachmentFile(urlStr, isInline)
         if (!jsonStr || jsonStr.length === 0) return
@@ -271,7 +280,7 @@ Kirigami.ApplicationWindow {
             attachmentsList = next
             dirty = true
             if (isInline && isHtmlMode && att.content_id) {
-                richHandler.insertHtmlAtCursor("<img src=\"" + urlStr + "\" alt=\"" + att.filename + "\" style=\"max-width: 100%;\" />")
+                richHandler.insertHtmlAtCursor("<img src=\"" + escapeHtmlAttr(urlStr) + "\" alt=\"" + escapeHtmlAttr(att.filename) + "\" style=\"max-width: 100%;\" />")
             }
         } catch (e) {}
     }
@@ -295,18 +304,37 @@ Kirigami.ApplicationWindow {
         return sum
     }
 
+    property string _pendingAutocompleteText: ""
+
+    Timer {
+        id: autocompleteDebounceTimer
+        interval: 150
+        repeat: false
+        onTriggered: {
+            var parts = composer._pendingAutocompleteText.split(/[,;]/)
+            var last = parts[parts.length - 1].trim()
+            if (last.length < 2) {
+                composer.autocompleteSuggestions = []
+                return
+            }
+            try {
+                composer.autocompleteSuggestions = JSON.parse(controller.autocompleteContacts(last))
+            } catch (e) {
+                composer.autocompleteSuggestions = []
+            }
+        }
+    }
+
     function updateAutocomplete(fieldText) {
-        var parts = fieldText.split(/[,;]/)
+        _pendingAutocompleteText = fieldText || ""
+        var parts = _pendingAutocompleteText.split(/[,;]/)
         var last = parts[parts.length - 1].trim()
         if (last.length < 2) {
+            autocompleteDebounceTimer.stop()
             autocompleteSuggestions = []
             return
         }
-        try {
-            autocompleteSuggestions = JSON.parse(controller.autocompleteContacts(last))
-        } catch (e) {
-            autocompleteSuggestions = []
-        }
+        autocompleteDebounceTimer.restart()
     }
 
     function applyAutocomplete(contact) {
@@ -897,6 +925,7 @@ Kirigami.ApplicationWindow {
                         onClicked: textColorMenu.open()
                         Controls.Menu {
                             id: textColorMenu
+                            popupType: Controls.Popup.Item
                             Controls.MenuItem { text: "Default"; onTriggered: richHandler.setTextColor(Kirigami.Theme.textColor) }
                             Controls.MenuItem { text: "Crimson Red"; onTriggered: richHandler.setTextColor("#c0392b") }
                             Controls.MenuItem { text: "Ocean Blue"; onTriggered: richHandler.setTextColor("#2980b9") }
@@ -914,6 +943,7 @@ Kirigami.ApplicationWindow {
                         onClicked: highlightMenu.open()
                         Controls.Menu {
                             id: highlightMenu
+                            popupType: Controls.Popup.Item
                             Controls.MenuItem { text: "No Highlight"; onTriggered: richHandler.setHighlightColor("transparent") }
                             Controls.MenuItem { text: "Yellow"; onTriggered: richHandler.setHighlightColor("#fff3a8") }
                             Controls.MenuItem { text: "Mint"; onTriggered: richHandler.setHighlightColor("#c8f7dc") }

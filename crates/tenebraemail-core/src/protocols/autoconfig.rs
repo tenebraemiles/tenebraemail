@@ -1,10 +1,14 @@
 use crate::error::{MailError, Result};
 use crate::models::{AuthMethod, IncomingProtocol, ProviderSettings, TlsMode};
 use crate::protocols::oauth2;
-use reqwest::Client;
+use reqwest::{redirect, Client};
 use serde::Deserialize;
 use std::cmp::Reverse;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+const MAX_AUTOCONFIG_XML_BYTES: usize = 256 * 1024;
+static AUTOCONFIG_CLIENT: OnceLock<Client> = OnceLock::new();
 
 /// Auto-discovers mail server settings for an email address using:
 /// 1. Built-in verified provider table (Gmail, Outlook/M365, Fastmail, iCloud, Yahoo, Zoho, Posteo, Mailbox.org, Disroot, GMX)
@@ -24,8 +28,8 @@ pub async fn autodiscover(email: &str) -> Result<ProviderSettings> {
 
     // Run DNS SRV + MX discovery and Autoconfig XML / Mozilla ISPDB concurrently.
     let (dns_res, xml_res) = tokio::join!(
-        discover_via_dns(&client, &domain, trimmed),
-        discover_via_autoconfig_xml(&client, &domain, trimmed),
+        discover_via_dns(client, &domain, trimmed),
+        discover_via_autoconfig_xml(client, &domain, trimmed),
     );
 
     if let Some(dns_settings) = dns_res {
@@ -63,8 +67,8 @@ pub async fn discover_jmap_session_url(email: &str) -> Option<String> {
     let client = build_client().ok()?;
     let jmap_name = format!("_jmap._tcp.{domain}");
     let (jmap_srvs, mx_hosts) = tokio::join!(
-        query_srv_records(&client, &jmap_name),
-        query_mx_records(&client, &domain),
+        query_srv_records(client, &jmap_name),
+        query_mx_records(client, &domain),
     );
     if let Some(best) = jmap_srvs.first() {
         return Some(jmap_session_url_from_srv(best));
@@ -76,20 +80,56 @@ pub async fn discover_jmap_session_url(email: &str) -> Option<String> {
 }
 
 fn extract_domain(email: &str) -> Option<String> {
-    email
-        .trim()
-        .split('@')
-        .nth(1)
-        .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
-        .filter(|d| !d.is_empty() && d.contains('.'))
+    let trimmed = email.trim();
+    let (local, raw_domain) = trimmed.rsplit_once('@')?;
+    if local.is_empty() || local.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let domain = raw_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if domain.is_empty() || domain.len() > 253 || !domain.contains('.') {
+        return None;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return None;
+        }
+    }
+    // Reject IPv4 literals (all-numeric TLD like `127.0.0.1`) or non-alpha TLDs.
+    if labels.last()?.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(domain)
 }
 
-fn build_client() -> Result<Client> {
-    Client::builder()
+fn build_client() -> Result<&'static Client> {
+    if let Some(c) = AUTOCONFIG_CLIENT.get() {
+        return Ok(c);
+    }
+    let policy = redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 3 || attempt.url().scheme() != "https" {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    });
+    let client = Client::builder()
         .timeout(Duration::from_secs(6))
-        .user_agent("TenebraeMail/0.3")
+        .redirect(policy)
+        .user_agent("TenebraeMail/0.4")
         .build()
-        .map_err(|e| MailError::Autoconfig(e.to_string()))
+        .map_err(|e| MailError::Autoconfig(e.to_string()))?;
+    Ok(AUTOCONFIG_CLIENT.get_or_init(|| client))
 }
 
 fn is_fastmail_public_domain(domain: &str) -> bool {
@@ -736,14 +776,27 @@ async fn fetch_autoconfig_xml(
     domain: &str,
     email: &str,
 ) -> Result<Option<ProviderSettings>> {
-    let resp = match client.get(url).send().await {
+    let mut resp = match client.get(url).send().await {
         Ok(r) if r.status().is_success() => r,
         _ => return Ok(None),
     };
-    let xml = resp
-        .text()
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_AUTOCONFIG_XML_BYTES {
+            return Ok(None);
+        }
+    }
+    let mut bytes = Vec::with_capacity(8192);
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| MailError::Autoconfig(e.to_string()))?;
+        .map_err(|e| MailError::Autoconfig(e.to_string()))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_AUTOCONFIG_XML_BYTES {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let xml = String::from_utf8_lossy(&bytes);
 
     let provider_name = extract_xml_tag(&xml, "displayShortName")
         .or_else(|| extract_xml_tag(&xml, "displayName"))
@@ -769,7 +822,11 @@ async fn fetch_autoconfig_xml(
         .unwrap_or(465);
     let smtp_tls = parse_socket_type(extract_xml_tag(&out_xml, "socketType").as_deref());
 
-    if incoming_host.is_empty() || smtp_host.is_empty() {
+    if incoming_host.is_empty()
+        || smtp_host.is_empty()
+        || incoming_host.chars().any(|c| c.is_control() || c.is_whitespace())
+        || smtp_host.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return Ok(None);
     }
 
@@ -828,6 +885,19 @@ fn parse_socket_type(st: Option<&str>) -> TlsMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_domain_rejects_malicious_inputs() {
+        assert_eq!(extract_domain("alice@Example.COM.").as_deref(), Some("example.com"));
+        assert!(extract_domain("alice@evil.com/path?x=1").is_none());
+        assert!(extract_domain("alice@127.0.0.1").is_none());
+        assert!(extract_domain("alice@host:8080").is_none());
+        assert!(extract_domain("alice@bad..domain.com").is_none());
+        assert!(extract_domain("alice@-bad.com").is_none());
+        assert!(extract_domain("alice@bad-.com").is_none());
+        assert!(extract_domain("alice@localhost").is_none());
+        assert!(extract_domain("@example.com").is_none());
+    }
 
     #[tokio::test]
     async fn builtin_providers_discover_instantly() {

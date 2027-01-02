@@ -5,7 +5,7 @@ use std::ffi::CString;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tenebraemail_core::composer::ComposeMode;
 use tenebraemail_core::config::{
@@ -22,6 +22,7 @@ use tenebraemail_core::MailService;
 
 unsafe extern "C" {
     fn tenebrae_send_kde_notification(title: *const std::ffi::c_char, body: *const std::ffi::c_char);
+    fn tenebrae_open_external_url(url: *const std::ffi::c_char) -> bool;
     fn tenebrae_apply_palette(
         follow_system: bool,
         window_bg: *const std::ffi::c_char,
@@ -34,7 +35,43 @@ unsafe extern "C" {
     );
 }
 
-fn apply_native_palette(theme: &ThemeDefinition) {
+#[derive(PartialEq, Eq)]
+struct PaletteCacheKey {
+    follow_system: bool,
+    window_bg: String,
+    view_bg: String,
+    alternate_bg: String,
+    text: String,
+    muted_text: String,
+    accent: String,
+    accent_text: String,
+}
+
+static LAST_APPLIED_PALETTE: OnceLock<Mutex<Option<PaletteCacheKey>>> = OnceLock::new();
+
+fn apply_native_palette(theme: &ThemeDefinition, force: bool) {
+    let key = PaletteCacheKey {
+        follow_system: theme.follow_system,
+        window_bg: theme.window_bg.clone(),
+        view_bg: theme.view_bg.clone(),
+        alternate_bg: theme.alternate_bg.clone(),
+        text: theme.text.clone(),
+        muted_text: theme.muted_text.clone(),
+        accent: theme.accent.clone(),
+        accent_text: theme.accent_text.clone(),
+    };
+    let cache = LAST_APPLIED_PALETTE.get_or_init(|| Mutex::new(None));
+    if !force {
+        if let Ok(guard) = cache.lock() {
+            if guard.as_ref() == Some(&key) {
+                return;
+            }
+        }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(key);
+    }
+
     let to_c = |s: &str| CString::new(s).unwrap_or_else(|_| CString::new("#000000").unwrap());
     let w = to_c(&theme.window_bg);
     let v = to_c(&theme.view_bg);
@@ -358,6 +395,10 @@ pub mod qobject {
 
         #[qinvokable]
         fn cancel_web_auth(self: Pin<&mut MailController>);
+
+        /// Opens an external URL only if it parses cleanly as `http`, `https`, or `mailto`.
+        #[qinvokable]
+        fn open_external_url(self: Pin<&mut MailController>, raw_url: QString);
     }
 
     impl cxx_qt::Threading for MailController {}
@@ -732,7 +773,7 @@ impl Default for MailControllerRust {
         let themes = service.list_themes();
         let active_theme = service.active_theme();
         let oauth_providers = service.oauth_providers();
-        apply_native_palette(&active_theme);
+        apply_native_palette(&active_theme, true);
 
         Self {
             accounts_json: QString::from("[]"),
@@ -1138,14 +1179,11 @@ fn truncate_label(raw: &str, max_chars: usize) -> String {
 
 fn clean_local_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
-    if let Some(stripped) = trimmed.strip_prefix("file:///") {
-        #[cfg(target_os = "windows")]
-        {
-            return PathBuf::from(stripped.replace("%20", " "));
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            return PathBuf::from(format!("/{stripped}").replace("%20", " "));
+    if trimmed.starts_with("file:") {
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            if let Ok(path) = parsed.to_file_path() {
+                return path;
+            }
         }
     }
     PathBuf::from(trimmed)
@@ -2118,6 +2156,58 @@ impl qobject::MailController {
         });
     }
 
+    fn refresh_accounts_json_only(mut self: Pin<&mut Self>) {
+        let accounts = self.rust().service.accounts();
+        if let Ok(j) = serde_json::to_string(&accounts) {
+            self.as_mut().set_accounts_json(QString::from(j.as_str()));
+        }
+    }
+
+    fn refresh_appearance_json_only(mut self: Pin<&mut Self>) {
+        let cfg = self.rust().service.config_snapshot();
+        if let Ok(j) = serde_json::to_string(&cfg.appearance) {
+            self.as_mut().set_appearance_json(QString::from(j.as_str()));
+        }
+    }
+
+    pub fn open_external_url(mut self: Pin<&mut Self>, raw_url: QString) {
+        let raw = raw_url.to_string();
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 8192
+            || trimmed.chars().any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0'))
+        {
+            self.as_mut()
+                .toast_message(QString::from("Blocked invalid external link"), true);
+            return;
+        }
+        match url::Url::parse(trimmed) {
+            Ok(parsed) if matches!(parsed.scheme(), "http" | "https" | "mailto") => {
+                if let Ok(c_url) = CString::new(parsed.as_str()) {
+                    let ok = unsafe { tenebrae_open_external_url(c_url.as_ptr()) };
+                    if !ok {
+                        self.as_mut().toast_message(
+                            QString::from("Failed to open external link in system handler"),
+                            true,
+                        );
+                    }
+                }
+            }
+            Ok(parsed) => {
+                let msg = format!(
+                    "Blocked unsafe link scheme '{}:' (only http, https, and mailto are allowed)",
+                    parsed.scheme()
+                );
+                self.as_mut()
+                    .toast_message(QString::from(msg.as_str()), true);
+            }
+            Err(_) => {
+                self.as_mut()
+                    .toast_message(QString::from("Blocked malformed external link"), true);
+            }
+        }
+    }
+
     pub fn set_account_check_interval(
         mut self: Pin<&mut Self>,
         account_id: QString,
@@ -2132,7 +2222,7 @@ impl qobject::MailController {
         let svc = self.rust().service.clone();
         match svc.set_account_check_interval(&acct, secs) {
             Ok(updated) => {
-                self.as_mut().refresh_all();
+                self.as_mut().refresh_accounts_json_only();
                 let desc = if updated.check_interval_secs == 0 {
                     format!("{}: automatic mail check disabled (manual only)", updated.email)
                 } else {
@@ -2161,8 +2251,8 @@ impl qobject::MailController {
         let svc = self.rust().service.clone();
         match svc.set_account_notifications_enabled(&acct, enabled) {
             Ok(updated) => {
-                self.as_mut().refresh_all();
-                self.as_mut().refresh_appearance_state();
+                self.as_mut().refresh_accounts_json_only();
+                self.as_mut().refresh_appearance_json_only();
                 let label = if updated.display_name.trim().is_empty() {
                     updated.email.as_str()
                 } else {
@@ -2187,8 +2277,8 @@ impl qobject::MailController {
         let svc = self.rust().service.clone();
         match svc.set_all_notifications_enabled(enabled) {
             Ok(()) => {
-                self.as_mut().refresh_all();
-                self.as_mut().refresh_appearance_state();
+                self.as_mut().refresh_accounts_json_only();
+                self.as_mut().refresh_appearance_json_only();
                 let msg = if enabled {
                     "Notifications enabled for all accounts"
                 } else {
@@ -3159,27 +3249,40 @@ impl qobject::MailController {
     }
 
     pub fn save_attachment_to_dir(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         attachment_id: QString,
         dir_url_or_path: QString,
     ) -> QString {
         let svc = self.rust().service.clone();
+        let rt = self.rust().runtime.clone();
+        let qt_thread = self.qt_thread();
+        let att_id = attachment_id.to_string();
         let dir = clean_local_path(&dir_url_or_path.to_string());
-        match svc.save_attachment(&attachment_id.to_string(), &dir) {
-            Ok(saved) => {
-                let s = saved.display().to_string();
-                self.as_mut().toast_message(
-                    QString::from(format!("Saved attachment to {s}").as_str()),
-                    false,
-                );
-                QString::from(s.as_str())
-            }
-            Err(e) => {
-                self.as_mut()
-                    .toast_message(QString::from(e.to_string().as_str()), true);
-                QString::from("")
-            }
-        }
+
+        rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || svc.save_attachment(&att_id, &dir)).await;
+            let _ = qt_thread.queue(move |mut qobj| match res {
+                Ok(Ok(saved)) => {
+                    let s = saved.display().to_string();
+                    qobj.as_mut().toast_message(
+                        QString::from(format!("Saved attachment to {s}").as_str()),
+                        false,
+                    );
+                }
+                Ok(Err(e)) => {
+                    qobj.as_mut()
+                        .toast_message(QString::from(e.to_string().as_str()), true);
+                }
+                Err(e) => {
+                    qobj.as_mut().toast_message(
+                        QString::from(format!("Failed saving attachment: {e}").as_str()),
+                        true,
+                    );
+                }
+            });
+        });
+
+        QString::from("")
     }
 
     // --- Account Management ---
@@ -3518,42 +3621,68 @@ impl qobject::MailController {
         }
     }
 
-    pub fn compact_cache(mut self: Pin<&mut Self>) {
+    pub fn compact_cache(self: Pin<&mut Self>) {
         let svc = self.rust().service.clone();
-        match svc.compact_cache() {
-            Ok(_) => {
-                self.as_mut().refresh_cache_stats();
-                self.as_mut()
-                    .toast_message(QString::from("Encrypted cache compacted"), false);
-            }
-            Err(e) => {
-                self.as_mut()
-                    .toast_message(QString::from(e.to_string().as_str()), true);
-            }
-        }
+        let rt = self.rust().runtime.clone();
+        let qt_thread = self.qt_thread();
+
+        rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || svc.compact_cache()).await;
+            let _ = qt_thread.queue(move |mut qobj| match res {
+                Ok(Ok(_)) => {
+                    qobj.as_mut().refresh_cache_stats();
+                    qobj.as_mut()
+                        .toast_message(QString::from("Encrypted cache compacted"), false);
+                }
+                Ok(Err(e)) => {
+                    qobj.as_mut()
+                        .toast_message(QString::from(e.to_string().as_str()), true);
+                }
+                Err(e) => {
+                    qobj.as_mut().toast_message(
+                        QString::from(format!("Cache compaction failed: {e}").as_str()),
+                        true,
+                    );
+                }
+            });
+        });
     }
 
-    pub fn clear_cache(mut self: Pin<&mut Self>) {
+    pub fn clear_cache(self: Pin<&mut Self>) {
         let svc = self.rust().service.clone();
-        match svc.clear_cache() {
-            Ok(_) => {
-                self.as_mut().refresh_all();
-                self.as_mut()
-                    .toast_message(QString::from("Local encrypted cache cleared"), false);
-            }
-            Err(e) => {
-                self.as_mut()
-                    .toast_message(QString::from(e.to_string().as_str()), true);
-            }
-        }
+        let rt = self.rust().runtime.clone();
+        let qt_thread = self.qt_thread();
+
+        rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || svc.clear_cache()).await;
+            let _ = qt_thread.queue(move |mut qobj| match res {
+                Ok(Ok(_)) => {
+                    qobj.as_mut().refresh_all();
+                    qobj.as_mut()
+                        .toast_message(QString::from("Local encrypted cache cleared"), false);
+                }
+                Ok(Err(e)) => {
+                    qobj.as_mut()
+                        .toast_message(QString::from(e.to_string().as_str()), true);
+                }
+                Err(e) => {
+                    qobj.as_mut().toast_message(
+                        QString::from(format!("Cache clear failed: {e}").as_str()),
+                        true,
+                    );
+                }
+            });
+        });
     }
 
     pub fn update_security_json(mut self: Pin<&mut Self>, security_json: QString) {
         let svc = self.rust().service.clone();
         match serde_json::from_str::<SecurityConfig>(&security_json.to_string()) {
-            Ok(sec) => match svc.update_security_config(sec) {
+            Ok(sec) => match svc.update_security_config(sec.clone()) {
                 Ok(()) => {
-                    self.as_mut().refresh_all();
+                    if let Ok(j) = serde_json::to_string(&sec) {
+                        self.as_mut().set_security_json(QString::from(j.as_str()));
+                    }
                     self.as_mut()
                         .toast_message(QString::from("Security settings saved"), false);
                 }
@@ -3572,9 +3701,12 @@ impl qobject::MailController {
     pub fn update_composer_config_json(mut self: Pin<&mut Self>, composer_json: QString) {
         let svc = self.rust().service.clone();
         match serde_json::from_str::<ComposerConfig>(&composer_json.to_string()) {
-            Ok(comp) => match svc.update_composer_config(comp) {
+            Ok(comp) => match svc.update_composer_config(comp.clone()) {
                 Ok(()) => {
-                    self.as_mut().refresh_all();
+                    if let Ok(j) = serde_json::to_string(&comp) {
+                        self.as_mut()
+                            .set_composer_config_json(QString::from(j.as_str()));
+                    }
                     self.as_mut()
                         .toast_message(QString::from("Composer preferences saved"), false);
                 }
@@ -3634,13 +3766,13 @@ impl qobject::MailController {
 
     // --- Themes & Layout ---
 
-    fn refresh_appearance_state(mut self: Pin<&mut Self>) {
+    fn refresh_appearance_state_inner(mut self: Pin<&mut Self>, force_palette: bool) {
         let svc = self.rust().service.clone();
         let cfg = svc.config_snapshot();
         let themes = svc.list_themes();
         let active = svc.active_theme();
         let providers = svc.oauth_providers();
-        apply_native_palette(&active);
+        apply_native_palette(&active, force_palette);
 
         if let Ok(j) = serde_json::to_string(&cfg.appearance) {
             self.as_mut().set_appearance_json(QString::from(j.as_str()));
@@ -3662,11 +3794,15 @@ impl qobject::MailController {
         }
     }
 
+    fn refresh_appearance_state(self: Pin<&mut Self>) {
+        self.refresh_appearance_state_inner(false);
+    }
+
     pub fn apply_theme(mut self: Pin<&mut Self>, theme_id: QString) {
         let svc = self.rust().service.clone();
         match svc.set_theme(&theme_id.to_string()) {
             Ok(active) => {
-                self.as_mut().refresh_appearance_state();
+                self.as_mut().refresh_appearance_state_inner(true);
                 self.as_mut().toast_message(
                     QString::from(format!("Applied theme: {}", active.name).as_str()),
                     false,
@@ -3688,7 +3824,7 @@ impl qobject::MailController {
         };
         match svc.set_layout_mode(parsed) {
             Ok(_) => {
-                self.as_mut().refresh_appearance_state();
+                self.as_mut().refresh_appearance_json_only();
                 let label = match parsed {
                     LayoutMode::ClassicThreeColumn => "Classic 3-Column",
                     LayoutMode::HorizontalSplit => "Horizontal Split",
@@ -3714,7 +3850,7 @@ impl qobject::MailController {
             _ => ReaderBackground::Theme,
         };
         if svc.set_reader_background(parsed).is_ok() {
-            self.as_mut().refresh_appearance_state();
+            self.as_mut().refresh_appearance_json_only();
         }
     }
 
@@ -3723,7 +3859,7 @@ impl qobject::MailController {
         match serde_json::from_str::<AppearanceConfig>(&appearance_json.to_string()) {
             Ok(appearance) => match svc.update_appearance_config(appearance) {
                 Ok(active) => {
-                    self.as_mut().refresh_appearance_state();
+                    self.as_mut().refresh_appearance_state_inner(false);
                     self.as_mut().toast_message(
                         QString::from(
                             format!("Appearance updated ({})", active.name).as_str(),
@@ -3746,7 +3882,7 @@ impl qobject::MailController {
     }
 
     pub fn reload_themes(mut self: Pin<&mut Self>) {
-        self.as_mut().refresh_appearance_state();
+        self.as_mut().refresh_appearance_state_inner(true);
         self.as_mut().toast_message(
             QString::from("Rescanned built-in, KDE Plasma, and custom themes"),
             false,

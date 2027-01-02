@@ -403,6 +403,8 @@ pub fn draft_attachment_from_path(path: &Path, is_inline: bool) -> Result<DraftA
 #[derive(Debug, Clone)]
 pub struct BuiltOutgoingEmail {
     pub from: EmailAddress,
+    pub to: Vec<EmailAddress>,
+    pub cc: Vec<EmailAddress>,
     pub recipients: Vec<EmailAddress>,
     pub raw_rfc5322: Vec<u8>,
     pub message_id: String,
@@ -569,12 +571,14 @@ pub fn build_rfc5322_message(
         .map_err(|e| MailError::Mime(format!("Failed to assemble RFC 5322 message: {e}")))?;
 
     let mut all_recipients = Vec::with_capacity(to_addrs.len() + cc_addrs.len() + bcc_addrs.len());
-    all_recipients.extend(to_addrs);
-    all_recipients.extend(cc_addrs);
+    all_recipients.extend(to_addrs.iter().cloned());
+    all_recipients.extend(cc_addrs.iter().cloned());
     all_recipients.extend(bcc_addrs);
 
     Ok(BuiltOutgoingEmail {
         from: from_valid,
+        to: to_addrs,
+        cc: cc_addrs,
         recipients: all_recipients,
         raw_rfc5322,
         message_id: format!("<{message_id}>"),

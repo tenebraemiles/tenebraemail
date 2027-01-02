@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 pub const CIPHER_NAME: &str = "XChaCha20-Poly1305 (256-bit)";
@@ -26,13 +27,14 @@ const KEYRING_DEK_ACCOUNT: &str = "local-cache-master-dek-v1";
 #[derive(Clone)]
 pub struct VaultCipher {
     key: Zeroizing<[u8; KEY_LEN]>,
+    cipher: XChaCha20Poly1305,
 }
 
 impl VaultCipher {
     pub fn from_raw_key(raw: [u8; KEY_LEN]) -> Self {
-        Self {
-            key: Zeroizing::new(raw),
-        }
+        let key = Zeroizing::new(raw);
+        let cipher = XChaCha20Poly1305::new(key.as_ref().into());
+        Self { key, cipher }
     }
 
     pub fn generate_random() -> Self {
@@ -48,12 +50,12 @@ impl VaultCipher {
     /// Encrypts `plaintext` bound to `aad`.
     /// Output format: `[version: 1B][nonce: 24B][ciphertext + 16B Poly1305 tag]`
     pub fn encrypt(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        let cipher = XChaCha20Poly1305::new(self.key.as_ref().into());
         let mut nonce_bytes = [0u8; NONCE_LEN];
         OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = XNonce::from_slice(&nonce_bytes);
 
-        let ciphertext = cipher
+        let ciphertext = self
+            .cipher
             .encrypt(nonce, Payload { msg: plaintext, aad })
             .map_err(|_| MailError::Crypto("AEAD encryption failed".to_string()))?;
 
@@ -77,8 +79,7 @@ impl VaultCipher {
         }
         let nonce = XNonce::from_slice(&blob[1..1 + NONCE_LEN]);
         let ciphertext = &blob[1 + NONCE_LEN..];
-        let cipher = XChaCha20Poly1305::new(self.key.as_ref().into());
-        cipher
+        self.cipher
             .decrypt(nonce, Payload { msg: ciphertext, aad })
             .map_err(|_| {
                 MailError::Crypto("AEAD authentication failed (wrong key or tampered data)".into())
@@ -165,6 +166,7 @@ pub struct SecretManager {
     backend: KeyringBackend,
     cipher: Option<VaultCipher>,
     use_os_keyring: bool,
+    vault_lock: Mutex<()>,
 }
 
 impl SecretManager {
@@ -184,6 +186,7 @@ impl SecretManager {
                         backend: KeyringBackend::MasterPasswordVault,
                         cipher: None, // Locked until unlock_with_master_password()
                         use_os_keyring: allow_os_keyring,
+                        vault_lock: Mutex::new(()),
                     });
                 }
             }
@@ -209,6 +212,7 @@ impl SecretManager {
                         backend: KeyringBackend::OsKeyring(os_keyring_label()),
                         cipher: Some(VaultCipher::from_raw_key(dek)),
                         use_os_keyring: true,
+                        vault_lock: Mutex::new(()),
                     });
                 }
                 Ok(None) => {
@@ -225,6 +229,7 @@ impl SecretManager {
                             backend: KeyringBackend::OsKeyring(os_keyring_label()),
                             cipher: Some(candidate),
                             use_os_keyring: true,
+                            vault_lock: Mutex::new(()),
                         });
                     }
                 }
@@ -244,6 +249,7 @@ impl SecretManager {
             backend: KeyringBackend::LocalRestrictedFile,
             cipher: Some(cipher),
             use_os_keyring: false,
+            vault_lock: Mutex::new(()),
         })
     }
 
@@ -333,7 +339,8 @@ impl SecretManager {
                 }
             }
         }
-        // Fallback: store encrypted inside `vault.bin` using the DEK.
+        // Fallback: store encrypted inside `vault.bin` using the DEK (serialized).
+        let _guard = self.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cipher = self.cipher()?;
         let mut map = self.load_fallback_secrets(cipher)?;
         map.insert(key_name, secret.to_string());
@@ -350,6 +357,7 @@ impl SecretManager {
                 }
             }
         }
+        let _guard = self.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cipher = self.cipher()?;
         let map = self.load_fallback_secrets(cipher)?;
         Ok(map.get(&key_name).map(|s| Zeroizing::new(s.clone())))
@@ -363,6 +371,7 @@ impl SecretManager {
                 let _ = entry.delete_credential();
             }
         }
+        let _guard = self.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(cipher) = self.cipher() {
             let mut map = self.load_fallback_secrets(cipher)?;
             if map.remove(&key_name).is_some() {

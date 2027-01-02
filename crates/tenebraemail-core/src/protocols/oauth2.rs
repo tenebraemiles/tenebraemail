@@ -9,11 +9,33 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 use url::Url;
+
+static OAUTH_CLIENT_STRICT: OnceLock<Client> = OnceLock::new();
+static OAUTH_CLIENT_INSECURE: OnceLock<Client> = OnceLock::new();
+
+fn oauth_http_client(strict_tls: bool) -> Result<&'static Client> {
+    let slot = if strict_tls {
+        &OAUTH_CLIENT_STRICT
+    } else {
+        &OAUTH_CLIENT_INSECURE
+    };
+    if let Some(c) = slot.get() {
+        return Ok(c);
+    }
+    let client = Client::builder()
+        .timeout(Duration::from_secs(25))
+        .danger_accept_invalid_certs(!strict_tls)
+        .user_agent("TenebraeMail/0.4")
+        .build()
+        .map_err(|e| MailError::OAuth2(format!("HTTP client error: {e}")))?;
+    Ok(slot.get_or_init(|| client))
+}
 
 /// Built-in public Desktop OAuth 2.0 Client ID for Google / Gmail.
 /// Can be overridden at build time (`TENEBRAE_GOOGLE_CLIENT_ID`), runtime env var, or in UI.
@@ -435,12 +457,7 @@ impl PendingWebAuth {
     ) -> Result<OAuthTokenBundle> {
         let code = self.wait_for_callback_code(wait_timeout).await?;
 
-        let client = Client::builder()
-            .timeout(Duration::from_secs(25))
-            .danger_accept_invalid_certs(!strict_tls)
-            .user_agent("TenebraeMail/0.1")
-            .build()
-            .map_err(|e| MailError::OAuth2(format!("HTTP client error: {e}")))?;
+        let client = oauth_http_client(strict_tls)?;
 
         let mut form: Vec<(&str, String)> = vec![
             ("grant_type", "authorization_code".to_string()),
@@ -505,97 +522,149 @@ impl PendingWebAuth {
     }
 
     async fn wait_for_callback_code(&self, wait_timeout: Duration) -> Result<String> {
-        let mut socket = timeout(wait_timeout, async {
-            if let Some(ref v6) = self.ipv6_listener {
-                tokio::select! {
-                    r = self.listener.accept() => r.map(|(s, _)| s),
-                    r = v6.accept() => r.map(|(s, _)| s),
-                }
-            } else {
-                self.listener.accept().await.map(|(s, _)| s)
-            }
-        })
-        .await
-        .map_err(|_| {
-            MailError::OAuth2(
-                "Timed out waiting for web sign-in callback from browser".to_string(),
-            )
-        })??;
-
-        let mut reader = BufReader::new(&mut socket);
-        let mut request_line = String::new();
-        reader.read_line(&mut request_line).await?;
-
-        // Drain HTTP headers until blank line.
-        let mut header_line = String::new();
-        loop {
-            header_line.clear();
-            let n = reader.read_line(&mut header_line).await?;
-            if n == 0 || header_line == "\r\n" || header_line == "\n" {
-                break;
-            }
-        }
-
-        let target = request_line
-            .split_whitespace()
-            .nth(1)
-            .ok_or_else(|| MailError::OAuth2("Malformed HTTP callback request".into()))?;
-        let full_url = Url::parse(&format!("http://127.0.0.1{target}"))
-            .map_err(|e| MailError::OAuth2(format!("Invalid callback URL: {e}")))?;
-
-        let params: HashMap<String, String> = full_url
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-
-        if let Some(err) = params.get("error") {
-            let desc = params
-                .get("error_description")
-                .cloned()
-                .unwrap_or_else(|| err.clone());
-            let _ = write_callback_html(
-                &mut socket,
-                false,
-                &format!("Authorization denied: {desc}"),
-            )
-            .await;
-            return Err(MailError::OAuth2(format!(
-                "Provider returned OAuth error '{err}': {desc}"
-            )));
-        }
-
-        let returned_state = params.get("state").map(String::as_str).unwrap_or("");
-        if returned_state != self.state {
-            let _ = write_callback_html(
-                &mut socket,
-                false,
-                "Security check failed: OAuth state mismatch.",
-            )
-            .await;
-            return Err(MailError::OAuth2(
-                "OAuth2 CSRF state parameter mismatch".to_string(),
-            ));
-        }
-
-        let Some(code) = params.get("code").filter(|c| !c.is_empty()).cloned() else {
-            let _ = write_callback_html(
-                &mut socket,
-                false,
-                "Missing authorization code in callback.",
-            )
-            .await;
-            return Err(MailError::OAuth2(
-                "Missing authorization code in callback".to_string(),
-            ));
+        const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+        const MAX_HTTP_HEADER_LINES: usize = 64;
+        let deadline = Instant::now() + wait_timeout;
+        let expected_path = if self.provider_id == "microsoft" {
+            "/"
+        } else {
+            "/callback"
         };
 
-        let _ = write_callback_html(
-            &mut socket,
-            true,
-            "Sign-in complete! You can safely close this tab and return to TenebraeMail.",
-        )
-        .await;
-        Ok(code)
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(MailError::OAuth2(
+                    "Timed out waiting for web sign-in callback from browser".to_string(),
+                ));
+            }
+
+            let mut socket = timeout(remaining, async {
+                if let Some(ref v6) = self.ipv6_listener {
+                    tokio::select! {
+                        r = self.listener.accept() => r.map(|(s, _)| s),
+                        r = v6.accept() => r.map(|(s, _)| s),
+                    }
+                } else {
+                    self.listener.accept().await.map(|(s, _)| s)
+                }
+            })
+            .await
+            .map_err(|_| {
+                MailError::OAuth2(
+                    "Timed out waiting for web sign-in callback from browser".to_string(),
+                )
+            })??;
+
+            let io_budget = Duration::from_secs(5).min(remaining);
+            let mut reader = BufReader::new(&mut socket);
+            let mut request_line = String::new();
+            let read_res = timeout(io_budget, reader.read_line(&mut request_line)).await;
+            let Ok(Ok(n)) = read_res else {
+                continue;
+            };
+            if n == 0 || request_line.len() > MAX_HTTP_HEADER_BYTES {
+                continue;
+            }
+
+            // Drain HTTP headers until blank line with strict byte and line bounds.
+            let mut header_bytes = request_line.len();
+            let mut header_line = String::new();
+            let mut header_ok = true;
+            for _ in 0..MAX_HTTP_HEADER_LINES {
+                header_line.clear();
+                match timeout(io_budget, reader.read_line(&mut header_line)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(len)) => {
+                        header_bytes = header_bytes.saturating_add(len);
+                        if header_bytes > MAX_HTTP_HEADER_BYTES {
+                            header_ok = false;
+                            break;
+                        }
+                        if header_line == "\r\n" || header_line == "\n" {
+                            break;
+                        }
+                    }
+                    _ => {
+                        header_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !header_ok {
+                continue;
+            }
+
+            let Some(target) = request_line.split_whitespace().nth(1) else {
+                continue;
+            };
+            let Ok(full_url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+                continue;
+            };
+
+            // Ignore incidental browser requests such as `/favicon.ico` and keep waiting.
+            if full_url.path() != expected_path {
+                let not_found =
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(not_found.as_bytes()).await;
+                let _ = socket.flush().await;
+                continue;
+            }
+
+            let params: HashMap<String, String> = full_url
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+
+            if let Some(err) = params.get("error") {
+                let desc = params
+                    .get("error_description")
+                    .cloned()
+                    .unwrap_or_else(|| err.clone());
+                let _ = write_callback_html(
+                    &mut socket,
+                    false,
+                    &format!("Authorization denied: {desc}"),
+                )
+                .await;
+                return Err(MailError::OAuth2(format!(
+                    "Provider returned OAuth error '{err}': {desc}"
+                )));
+            }
+
+            let returned_state = params.get("state").map(String::as_str).unwrap_or("");
+            if returned_state != self.state {
+                let _ = write_callback_html(
+                    &mut socket,
+                    false,
+                    "Security check failed: OAuth state mismatch.",
+                )
+                .await;
+                return Err(MailError::OAuth2(
+                    "OAuth2 CSRF state parameter mismatch".to_string(),
+                ));
+            }
+
+            let Some(code) = params.get("code").filter(|c| !c.is_empty()).cloned() else {
+                let _ = write_callback_html(
+                    &mut socket,
+                    false,
+                    "Missing authorization code in callback.",
+                )
+                .await;
+                return Err(MailError::OAuth2(
+                    "Missing authorization code in callback".to_string(),
+                ));
+            };
+
+            let _ = write_callback_html(
+                &mut socket,
+                true,
+                "Sign-in complete! You can safely close this tab and return to TenebraeMail.",
+            )
+            .await;
+            return Ok(code);
+        }
     }
 }
 
@@ -613,12 +682,7 @@ pub async fn refresh_access_token(
 
     validate_oauth_endpoint(&bundle.token_url)?;
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(20))
-        .danger_accept_invalid_certs(!strict_tls)
-        .user_agent("TenebraeMail/0.1")
-        .build()
-        .map_err(|e| MailError::OAuth2(format!("HTTP client error: {e}")))?;
+    let client = oauth_http_client(strict_tls)?;
 
     let mut form: Vec<(&str, String)> = vec![
         ("grant_type", "refresh_token".to_string()),
@@ -663,12 +727,31 @@ pub async fn refresh_access_token(
     Ok(updated)
 }
 
-/// Attempts to open a URL in the user's default system web browser (Linux & Windows).
+/// Attempts to open a validated external URL (`https://`, `http://`, or `mailto:`) in the
+/// user's default system handler (Linux, macOS & Windows).
 pub fn open_in_system_browser(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 8192
+        || trimmed.chars().any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0'))
+    {
+        return Err(MailError::Validation("Invalid external URL".into()));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| MailError::Validation(format!("Invalid external URL: {e}")))?;
+    match parsed.scheme() {
+        "https" | "http" | "mailto" => {}
+        other => {
+            return Err(MailError::Validation(format!(
+                "Blocked external URL with disallowed scheme '{other}'"
+            )));
+        }
+    }
+    let safe_url = parsed.as_str();
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
+            .args(["url.dll,FileProtocolHandler", safe_url])
             .spawn()
             .map_err(|e| MailError::OAuth2(format!("Failed to launch Windows browser: {e}")))?;
         return Ok(());
@@ -676,7 +759,7 @@ pub fn open_in_system_browser(url: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg(url)
+            .arg(safe_url)
             .spawn()
             .map_err(|e| MailError::OAuth2(format!("Failed to launch browser: {e}")))?;
         return Ok(());
@@ -684,7 +767,7 @@ pub fn open_in_system_browser(url: &str) -> Result<()> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open")
-            .arg(url)
+            .arg(safe_url)
             .spawn()
             .map_err(|e| MailError::OAuth2(format!("Failed to launch xdg-open: {e}")))?;
         return Ok(());
