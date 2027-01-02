@@ -25,6 +25,7 @@ makedepends=(
   'gcc'
   'lld'
   'pkgconf'
+  'vulkan-headers'
 )
 options=('!debug')
 

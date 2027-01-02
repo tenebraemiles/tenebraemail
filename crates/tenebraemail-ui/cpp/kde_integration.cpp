@@ -30,7 +30,8 @@
 #include <QWindow>
 #include <QtGlobal>
 #include <QtQml>
-#if QT_CONFIG(vulkan)
+#if QT_CONFIG(vulkan) && __has_include(<vulkan/vulkan.h>)
+#define TENEBRAE_HAS_QT_VULKAN 1
 #include <QVulkanInstance>
 #endif
 
@@ -360,7 +361,7 @@ void configureHardwareAcceleration() {
 #elif defined(Q_OS_LINUX)
     // On Linux (Wayland & X11), prefer Vulkan hardware acceleration when compiled into Qt
     // and supported by a working GPU Vulkan ICD; fall back cleanly to OpenGL otherwise.
-#if QT_CONFIG(vulkan)
+#ifdef TENEBRAE_HAS_QT_VULKAN
     QVulkanInstance vkProbe;
     if (vkProbe.create()) {
         vkProbe.destroy();

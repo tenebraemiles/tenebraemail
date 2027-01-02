@@ -27,7 +27,7 @@ jobs:
       - name: Install Arch Linux build dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            base-devel git curl lld pkgconf \
+            base-devel git curl lld pkgconf vulkan-headers \
             qt6-base qt6-declarative qt6-svg qt6-webengine \
             kirigami kcoreaddons ki18n kiconthemes knotifications kstatusnotifieritem \
             qqc2-desktop-style breeze-icons
